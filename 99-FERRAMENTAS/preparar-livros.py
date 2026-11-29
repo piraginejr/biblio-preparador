@@ -6494,10 +6494,14 @@ TIPOS_CADASTRO_ESPECIFICO = {
 EXTENSOES_APRESENTACAO = {".ppt", ".pptx", ".pps", ".ppsx", ".odp"}
 
 
-def origem_e_apresentacao(arquivos_origem):
-    """A procedência decide o tipo: quem veio de .pptx é apresentação."""
-    return any(pathlib.Path(str(p)).suffix.lower() in EXTENSOES_APRESENTACAO
-               for p in (arquivos_origem or []))
+def origem_e_apresentacao(arquivos_origem, nome_pdf=""):
+    """Reconhece a origem dos slides, inclusive em PDFs já convertidos."""
+    if any(pathlib.Path(str(p)).suffix.lower() in EXTENSOES_APRESENTACAO
+           for p in (arquivos_origem or [])):
+        return True
+    nome = pathlib.Path(nome_pdf).name
+    origem = re.search(r"(\.[a-z0-9]+)(?:\s*\(\d+\))?\.pdf$", nome, re.I)
+    return bool(origem and origem.group(1).lower() in EXTENSOES_APRESENTACAO)
 
 
 def _revisao_define_tipo(rev):
@@ -6520,7 +6524,7 @@ def processar(caminho, usar_api=True, capa="", paginas=None,
     origem_word = any(pathlib.Path(str(p)).suffix.lower() in {
                          '.doc', '.docx', '.rtf', '.odt', '.fodt', '.sxw', '.txt'}
                       for p in arquivos_origem)
-    origem_apresentacao = origem_e_apresentacao(arquivos_origem)
+    origem_apresentacao = origem_e_apresentacao(arquivos_origem, nome)
 
     paginas = paginas if paginas is not None else paginas_pdftotext(caminho)
     diagnostico = diagnosticar_ocr(caminho, paginas)
@@ -6547,6 +6551,8 @@ def processar(caminho, usar_api=True, capa="", paginas=None,
     doc = metadados_pdf(caminho)
     tipo_preliminar, _ = tipo_documento_e_autor(
         t, paginas, metadados=doc, nome=nome, origem_word=origem_word)
+    if origem_apresentacao and not _revisao_define_tipo(rev):
+        tipo_preliminar = "apresentação"
 
     # Primeira chave bibliográfica: lê o EAN/ISBN na contracapa (e, se
     # necessário, na capa). Não é OCR e não impede livros antigos sem código.
@@ -6658,7 +6664,8 @@ def processar(caminho, usar_api=True, capa="", paginas=None,
     artigo = (metadados_artigo_paginas(paginas, nome=nome)
               if tipo_documento == "artigo" else {})
     cabecalho_periodico = validacao_bibliografica.cabecalho_periodico(paginas)
-    if cabecalho_periodico and not _revisao_define_tipo(rev):
+    if (cabecalho_periodico and not origem_apresentacao
+            and not _revisao_define_tipo(rev)):
         tipo_documento = 'artigo'
         artigo.update(cabecalho_periodico)
     if artigo.get("titulo"):

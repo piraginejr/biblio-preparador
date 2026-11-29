@@ -398,6 +398,12 @@ class ApresentacaoTest(unittest.TestCase):
         self.assertFalse(self.P.origem_e_apresentacao([]))
         self.assertFalse(self.P.origem_e_apresentacao(None))
 
+    def test_pdf_convertido_conserva_procedencia_da_apresentacao(self):
+        self.assertTrue(self.P.origem_e_apresentacao([], "Slides.PPTX (2).pdf"))
+        self.assertTrue(self.P.origem_e_apresentacao([], "Slides.odp.pdf"))
+        self.assertFalse(self.P.origem_e_apresentacao([], "Slides.docx (2).pdf"))
+        self.assertFalse(self.P.origem_e_apresentacao([], "Guia de .pptx e PDF.pdf"))
+
     def test_apresentacao_nao_exige_editora_data_nem_autor(self):
         # a regra ja existente cobra esses campos so de livro/coletanea;
         # o teste trava isso para que "apresentacao" nao caia na lista.
