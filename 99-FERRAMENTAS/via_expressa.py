@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Simula a admissão de um lote pré-preparado, somente com leituras locais."""
+
+import argparse
+from collections import Counter
+from contextlib import contextmanager
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import validacao_bibliografica as bibliografia
+
+
+MANIFESTO = "00_MANIFESTO_VIA_EXPRESSA.json"
+CONTRATO = "pacote_pre_preparado_v1"
+ANEXOS = {
+    "pdf": ("pdf_remoto", ".", {".pdf"}),
+    "capa": ("capa_remota", "_capas", {".jpg", ".jpeg"}),
+    "ficha": ("metadados_remoto", "_metadados", {".json"}),
+}
+
+
+def carregar_motor(nome, arquivo):
+    spec = importlib.util.spec_from_file_location(nome, Path(__file__).with_name(arquivo))
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+def objeto(valor, descricao):
+    if not isinstance(valor, dict):
+        raise ValueError(f"{descricao}: esperado objeto JSON")
+    return valor
+
+
+def texto(valor):
+    return valor.strip() if isinstance(valor, str) else ""
+
+
+def digest(valor):
+    valor = texto(valor).lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", valor):
+        raise ValueError("SHA-256 ausente ou inválido")
+    return valor
+
+
+def caminho_relativo(lote_nome, valor, pasta, extensoes, legado=False):
+    bruto = texto(valor)
+    rel = PurePosixPath(bruto)
+    if (not bruto or rel.is_absolute() or ".." in rel.parts
+            or any(c in "\\:" or ord(c) < 32 for c in bruto)):
+        raise ValueError("caminho inválido ou fora do lote")
+    if legado and lote_nome in rel.parts[:-1]:
+        rel = PurePosixPath(*rel.parts[rel.parts.index(lote_nome) + 1:])
+    if rel.parent != PurePosixPath(pasta) or rel.suffix.lower() not in extensoes:
+        raise ValueError(f"arquivo fora da pasta ou do formato esperado: {rel}")
+    return rel
+
+
+def resolver(lote, valor, pasta, extensoes):
+    rel = caminho_relativo(lote.name, valor, pasta, extensoes)
+    arquivo = lote / rel
+    if arquivo.is_symlink() or not arquivo.resolve().is_relative_to(lote):
+        raise ValueError(f"referência indireta fora do contrato: {rel}")
+    if not arquivo.is_file():
+        raise ValueError(f"arquivo ausente: {rel}")
+    return arquivo
+
+
+class OrigemLocal:
+    def __init__(self, caminho):
+        self.raiz = Path(caminho).resolve()
+        self.nome = self.raiz.name
+
+    def manifesto(self):
+        return resolver(self.raiz, MANIFESTO, ".", {".json"}).read_bytes()
+
+    def conferir(self, rel, ref):
+        caminho = resolver(self.raiz, str(rel), str(rel.parent), {rel.suffix.lower()})
+        if ref and caminho.stat().st_size != ref["tamanho_bytes"]:
+            raise ValueError(f"tamanho divergente: {rel}")
+
+    def inventario(self):
+        return {
+            PurePosixPath(arq.relative_to(self.raiz).as_posix())
+            for _, pasta, extensoes in ANEXOS.values()
+            for arq in (self.raiz / pasta).glob("*")
+            if arq.is_file() and arq.suffix.lower() in extensoes
+        }
+
+    @contextmanager
+    def materializar(self, _arquivos):
+        yield self.raiz
+
+
+class OrigemRclone:
+    def __init__(self, remoto):
+        if not re.fullmatch(r"[\w.-]+:[^:\x00-\x1f]+", remoto):
+            raise ValueError("origem rclone inválida; use remoto:caminho/do/lote")
+        self.remoto = remoto.rstrip("/")
+        caminho = PurePosixPath(self.remoto.split(":", 1)[1])
+        if caminho.is_absolute() or ".." in caminho.parts:
+            raise ValueError("caminho do lote remoto inválido")
+        self.nome = caminho.name
+        self.binario = (os.environ.get("BIBLIO_RCLONE") or shutil.which("rclone")
+                        or str(Path.home() / ".local/bin/rclone"))
+        entradas = json.loads(self.executar(
+            "lsjson", "--recursive", "--max-depth", "2", "--files-only", "--fast-list",
+            self.remoto, prazo=90))
+        self._arquivos = {}
+        for entrada in entradas:
+            rel = PurePosixPath(entrada["Path"])
+            if rel in self._arquivos:
+                raise ValueError(f"caminho ambíguo no Drive: {rel}")
+            self._arquivos[rel] = entrada
+
+    def executar(self, *args, prazo):
+        try:
+            return subprocess.run(
+                [self.binario, "--contimeout", "10s", "--timeout", "30s",
+                 "--retries", "2", "--low-level-retries", "2", *args],
+                check=True, capture_output=True, timeout=prazo,
+            ).stdout
+        except subprocess.CalledProcessError as exc:
+            detalhe = exc.stderr.decode(errors="replace")[-350:].strip()
+            raise ValueError(f"rclone {args[0]} falhou ({exc.returncode}): {detalhe}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"rclone {args[0]} excedeu {prazo}s") from exc
+
+    def manifesto(self):
+        return self.executar("cat", f"{self.remoto}/{MANIFESTO}", prazo=50)
+
+    def conferir(self, rel, ref):
+        arquivo = self._arquivos.get(rel)
+        if arquivo is None:
+            raise ValueError(f"arquivo ausente no Drive: {rel}")
+        if ref and arquivo.get("Size") != ref["tamanho_bytes"]:
+            raise ValueError(f"tamanho divergente no Drive: {rel}")
+        if ref and texto(ref.get("drive_id")) and arquivo.get("ID") != ref["drive_id"]:
+            raise ValueError(f"ID do arquivo diverge no Drive: {rel}")
+
+    def inventario(self):
+        formatos = {PurePosixPath(pasta): ext for _, pasta, ext in ANEXOS.values()}
+        return {p for p in self._arquivos if p.suffix.lower() in formatos.get(p.parent, ())}
+
+    @contextmanager
+    def materializar(self, arquivos):
+        with tempfile.TemporaryDirectory(prefix="biblio-expressa-") as temporario:
+            raiz = Path(temporario).resolve() / self.nome
+            lista = raiz.parent / "arquivos.txt"
+            lista.write_text("\n".join(str(p) for p in arquivos.values()) + "\n", encoding="utf-8")
+            self.executar("copy", "--files-from-raw", str(lista), "--no-traverse",
+                          "--transfers", "3", self.remoto, str(raiz), prazo=300)
+            yield raiz
+
+
+def referencias(origem, item, legado):
+    arquivos, hashes = {}, {}
+    for papel, (chave, pasta, extensoes) in ANEXOS.items():
+        if legado:
+            rel = caminho_relativo(origem.nome, item.get(chave), pasta, extensoes, True)
+            origem.conferir(rel, None)
+            arquivos[papel] = rel
+            continue
+        ref = objeto(item.get(papel), papel)
+        rel = caminho_relativo(origem.nome, ref.get("caminho_relativo"), pasta, extensoes)
+        tamanho = ref.get("tamanho_bytes")
+        if type(tamanho) is not int or tamanho <= 0:
+            raise ValueError(f"tamanho inválido: {papel}")
+        origem.conferir(rel, ref)
+        arquivos[papel] = rel
+        hashes[papel] = digest(ref.get("sha256"))
+    if legado:
+        hashes["pdf"] = digest(item.get("hash_sha256"))
+    elif item.get("hash_sha256") and digest(item["hash_sha256"]) != hashes["pdf"]:
+        raise ValueError("SHA-256 do PDF diverge entre os campos do manifesto")
+    return arquivos, hashes
+
+
+def conferir_ficha(lote, item, arquivos, hashes, legado):
+    bruto = arquivos["ficha"].read_bytes()
+    if not legado and hashlib.sha256(bruto).hexdigest() != hashes["ficha"]:
+        raise ValueError("SHA-256 da ficha diverge do manifesto")
+    ficha = objeto(json.loads(bruto), "ficha")
+    if ficha.get("contrato_pacote") != CONTRATO or ficha.get("tombo_id") != item["tombo_id"]:
+        raise ValueError("contrato ou tombo diverge na ficha")
+    if digest(ficha.get("hash_pdf_preparado")) != hashes["pdf"]:
+        raise ValueError("SHA-256 do PDF diverge entre a ficha e o manifesto")
+    for papel, campo in (("pdf", "pdf_preparado"), ("capa", "capa")):
+        _, pasta, extensoes = ANEXOS[papel]
+        if resolver(lote, ficha.get(campo), pasta, extensoes) != arquivos[papel]:
+            raise ValueError(f"referência da ficha diverge: {papel}")
+    cidade = texto(ficha.get("lugar"))
+    chicago = objeto(ficha.get("chicago"), "Chicago")
+    blocos = [chicago] if legado else [
+        objeto(chicago.get(edicao), edicao) for edicao in ("edicao_17", "edicao_18")
+    ]
+    cidade_norm = bibliografia.normalizar(cidade)
+    for bloco in blocos:
+        if not cidade_norm or any(
+            f" {cidade_norm} " not in f" {bibliografia.normalizar(texto(bloco.get(campo)))} "
+            for campo in ("bibliografia", "nota_completa", "autor_data")
+        ) or not texto(bloco.get("nota_curta")):
+            raise ValueError("cidade ausente ou divergente nas referências Chicago")
+    if not legado:
+        evidencias = objeto(item.get("evidencias"), "evidências")
+        edicao = objeto(evidencias.get("edicao_cidade"), "cidade da edição")
+        ocr = objeto(evidencias.get("ocr_legibilidade"), "legibilidade")
+        idioma = objeto(evidencias.get("idioma"), "idioma")
+        if (edicao.get("confirmada") is not True or texto(edicao.get("lugar")) != cidade
+                or ocr.get("legivel") is not True or evidencias.get("tipo_obra") != "livro"
+                or idioma.get("atual") != ficha.get("idioma")
+                or ficha.get("estado_via_expressa") not in (None, "apto")):
+            raise ValueError("evidências ou estado da ficha incompatíveis com aprovação")
+    # A ficha do Drive não pode declarar uma revisão local e dispensar a auditoria.
+    ficha.pop("revisao_manual_aprovada", None)
+    return ficha
+
+
+def amostrar_pdf(pdf, ficha, preparo):
+    info = subprocess.run(["pdfinfo", str(pdf)], check=True, capture_output=True, text=True, timeout=25)
+    total = re.search(r"^Pages:\s+(\d+)", info.stdout, re.MULTILINE)
+    if not total or int(total[1]) < 1:
+        raise ValueError("PDF sem número verificável de páginas")
+    paginas = int(total[1])
+    if str(ficha.get("nPaginas", "")).strip() != str(paginas):
+        raise ValueError(f"quantidade de páginas da ficha diverge do PDF ({paginas})")
+    meio = max(1, paginas // 2)
+    amostras = []
+    for primeira in sorted({min(4, paginas), meio, max(1, paginas * 3 // 4)}):
+        resultado = subprocess.run(
+            ["pdftotext", "-f", str(primeira), "-l", str(min(primeira + 2, paginas)), str(pdf), "-"],
+            check=True, capture_output=True, text=True, timeout=25,
+        )
+        if preparo.qualidade_ocr(resultado.stdout) >= preparo.LIMIAR_OCR:
+            amostras.append(resultado.stdout)
+    if not amostras:
+        raise ValueError("amostra do miolo sem texto pesquisável legível")
+    idioma = preparo.idioma_do_texto("\n".join(amostras))
+    if idioma and idioma != ficha.get("idioma"):
+        raise ValueError(f"idioma do miolo ({idioma}) diverge da ficha ({ficha.get('idioma')})")
+    return {"paginas": paginas, "amostras_legiveis": len(amostras), "idioma_detectado": idioma}
+
+
+def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
+    from PIL import Image
+
+    origem = OrigemRclone(origem_rclone) if origem_rclone else OrigemLocal(lote)
+    bruto = origem.manifesto()
+    dados = objeto(json.loads(bruto), "manifesto")
+    if dados.get("contrato_pacote") != CONTRATO or not isinstance(dados.get("itens"), list):
+        raise ValueError("manifesto com contrato ou lista de itens inválidos")
+    if (dados.get("lote_id") or dados.get("lote")) != origem.nome:
+        raise ValueError("identificador do lote diverge da pasta")
+    legado = "lote_id" not in dados and "revisao_lote" not in dados
+    api = carregar_motor("api_via_expressa", "enviar-livro-api.py")
+    preparo = carregar_motor("preparo_via_expressa", "preparar-livros.py")
+    for programa in ("pdfinfo", "pdftotext"):
+        if not shutil.which(programa):
+            raise ValueError(f"dependência necessária: {programa} (Poppler)")
+    diario, revisoes = {}, {}
+    if raiz_biblio:
+        controle = Path(raiz_biblio) / "_controle"
+        diario = objeto(objeto(json.loads((controle / "envios-api.json").read_bytes()),
+                               "diário").get("envios"), "histórico")
+        arquivo_revisoes = controle / "revisoes-manuais.json"
+        if arquivo_revisoes.is_file():
+            revisoes = objeto(objeto(json.loads(arquivo_revisoes.read_bytes()),
+                                     "revisões").get("livros"), "livros revisados")
+    entradas = dados["itens"]
+    tombos = Counter(texto(i.get("tombo_id")) for i in entradas if isinstance(i, dict))
+    declarados = Counter()
+    usados = set()
+    resultados = []
+    candidatos = []
+    for numero, entrada in enumerate(entradas, 1):
+        registro = {"linha": numero, "estado": "revisar", "motivos": []}
+        resultados.append(registro)
+        try:
+            item = objeto(entrada, "item")
+            tombo = texto(item.get("tombo_id"))
+            estado = item.get("estado", "apto" if legado else None)
+            registro.update(tombo_id=tombo, estado_manifesto=estado, arquivo=texto(item.get("arquivo")))
+            if not tombo or tombos[tombo] != 1 or estado not in ("apto", "revisar"):
+                raise ValueError("tombo ausente, repetido ou estado inválido")
+            arquivos, hashes = referencias(origem, item, legado)
+            usados.update(arquivos.values())
+            declarados[hashes["pdf"]] += 1
+            registro["sha256_pdf"] = hashes["pdf"]
+            if estado == "revisar":
+                motivos = item.get("motivos", [])
+                registro["motivos"] = [m for m in motivos if texto(m)] if isinstance(motivos, list) else []
+                if not registro["motivos"]:
+                    registro["motivos"] = [texto(item.get("motivo")) or "revisão indicada no manifesto"]
+                continue
+            candidatos.append((item, arquivos, hashes, registro))
+        except (OSError, ValueError, UnicodeError) as exc:
+            registro["motivos"].append(str(exc))
+
+    for indice, (item, arquivos, hashes, registro) in enumerate(candidatos, 1):
+        if progresso:
+            progresso(indice, len(candidatos), registro["tombo_id"])
+        try:
+            if declarados[hashes["pdf"]] != 1:
+                raise ValueError("mesmo PDF declarado mais de uma vez no lote")
+            if hashes["pdf"] in diario:
+                raise ValueError("PDF já consta no diário oficial da instalação; conferir estado")
+            with origem.materializar(arquivos) as lote_local:
+                locais = {papel: resolver(lote_local, str(rel), *ANEXOS[papel][1:])
+                          for papel, rel in arquivos.items()}
+                ficha = conferir_ficha(lote_local, item, locais, hashes, legado)
+                for chave in {hashes["pdf"], texto(ficha.get("hash_sha256"))}:
+                    revisao = revisoes.get(chave)
+                    if revisao and (revisao.get("aprovado") is not True or any(
+                        ficha.get(campo) != valor for campo, valor in revisao.get("campos", {}).items()
+                    )):
+                        raise ValueError("ficha depende de decisão da revisão humana local")
+                pdf, capa = locais["pdf"], locais["capa"]
+                if not legado and api.sha256(capa) != hashes["capa"]:
+                    raise ValueError("SHA-256 da capa diverge do manifesto")
+                with Image.open(capa) as imagem:
+                    if imagem.format != "JPEG":
+                        raise ValueError("capa não é JPEG")
+                    imagem.load()
+                erros = api.validar(ficha, pdf, capa)
+                if erros:
+                    registro["motivos"].extend(erros)
+                    continue
+                registro["amostra_pdf"] = amostrar_pdf(pdf, ficha, preparo)
+                registro["estado"] = "apto"
+        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError,
+                Image.DecompressionBombError) as exc:
+            registro["motivos"].append(str(exc))
+
+    revisao_confirmada = False
+    pendencia_revisao = ""
+    try:
+        revisao_confirmada = origem.manifesto() == bruto
+        if not revisao_confirmada:
+            pendencia_revisao = "O manifesto mudou durante a simulação."
+    except (OSError, ValueError):
+        pendencia_revisao = "A revisão do manifesto não pôde ser confirmada ao final."
+    encontrados = origem.inventario() - {PurePosixPath(MANIFESTO)}
+    contagem = Counter(r["estado"] for r in resultados)
+    return {
+        "modo": "simulacao", "lote": origem.nome, "manifesto_legado": legado,
+        "revisao": dados.get("revisao_lote") or dados.get("gerado_em"),
+        "revisao_confirmada": revisao_confirmada, "pendencia_revisao": pendencia_revisao,
+        "manifesto_sha256": hashlib.sha256(bruto).hexdigest(),
+        "totais": {"itens": len(resultados), "aptos": contagem["apto"],
+                   "revisar": contagem["revisar"], "cadastros": 0},
+        "desviados_manifesto_legado": dados.get("desviados_para_esteira_normal", []) if legado else [],
+        "arquivos_sem_referencia": sorted(str(p) for p in encontrados - usados),
+        "itens": resultados,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("lote", nargs="?", type=Path)
+    parser.add_argument("--origem-rclone", metavar="REMOTO:CAMINHO")
+    parser.add_argument("--raiz-biblio", type=Path, help="consulta o diário e as revisões locais")
+    parser.add_argument("--relatorio", type=Path, help="grava JSON em arquivo novo fora do lote")
+    args = parser.parse_args()
+    if bool(args.lote) == bool(args.origem_rclone):
+        parser.error("informe uma pasta local ou --origem-rclone")
+    try:
+        if args.relatorio and (
+            (args.lote and args.relatorio.resolve().is_relative_to(args.lote.resolve()))
+            or args.relatorio.exists()
+        ):
+            raise ValueError("o relatório deve ser um arquivo novo fora da pasta do lote")
+        def andamento(n, total, tombo):
+            print(f"Validando {n}/{total} {tombo}", file=sys.stderr, flush=True)
+        resultado = simular(args.lote, args.raiz_biblio, andamento, origem_rclone=args.origem_rclone)
+        if args.relatorio:
+            with args.relatorio.open("x", encoding="utf-8") as saida:
+                json.dump(resultado, saida, ensure_ascii=False, indent=2)
+                saida.write("\n")
+            print(json.dumps(resultado["totais"], ensure_ascii=False))
+        else:
+            print(json.dumps(resultado, ensure_ascii=False, indent=2))
+    except (OSError, ValueError, ImportError) as exc:
+        parser.exit(2, f"Simulação interrompida: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

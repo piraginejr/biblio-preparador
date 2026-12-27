@@ -27,6 +27,31 @@ cd biblio-preparador
 O construtor atual gera um aplicativo para Mac Apple Silicon (arm64).
 Windows ainda não tem instalador; Mac Intel requer adaptação e validação.
 
+## Simular a Via Expressa
+
+Com Poppler e Pillow disponíveis, aponte o motor para a pasta que contém
+`00_MANIFESTO_VIA_EXPRESSA.json`, inclusive uma pasta do Google Drive montada
+no computador. O comando testa os itens declarados aptos, lista pendências e
+grava um relatório fora do lote. Os itens já marcados para revisão mantêm seus
+motivos. O Drive pode baixar sob demanda os arquivos lidos no teste.
+
+```bash
+PYTHONPYCACHEPREFIX=/private/tmp/biblio-pycache python3 \
+  99-FERRAMENTAS/via_expressa.py "/caminho/do/lote" \
+  --raiz-biblio "/caminho/da/biblioteca/livros" \
+  --relatorio "/caminho/privado/resultado-via-expressa.json"
+```
+
+`--raiz-biblio` acrescenta a conferência do diário e das revisões humanas.
+O resultado indica elegibilidade local. O comando só oferece simulação.
+
+Em máquinas com rclone autenticado, use `--origem-rclone "remoto:caminho/do/lote"`
+no lugar da pasta local. O motor confere os IDs e tamanhos disponíveis no Drive
+e baixa cada trio apto em um diretório temporário descartável. Configure
+`BIBLIO_RCLONE` se o binário estiver fora do `PATH`. Ao final, o relatório
+indica se o manifesto ainda corresponde à revisão inicial. O contrato está
+no [ADR-001](docs/ADR-001-motor-tombo-cooperativo-chicago.md).
+
 ## Segurança
 
 Senhas, acervo, filas, caches, auditorias privadas e pacotes de migração não
