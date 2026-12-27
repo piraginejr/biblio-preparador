@@ -216,6 +216,16 @@ fila estava vazia porque as revisões nunca tinham sido aplicadas.
 
 Pular o reprocessamento faz a fila ficar vazia, e vazio parece defeito.
 
+## Entrada pela Via Expressa
+
+A auditoria externa entrega a revisão fechada do lote, com arquivos e
+evidências vinculados por manifesto. O operador começa pela simulação, lê
+as pendências e confere se a revisão do manifesto foi confirmada ao final.
+Tombo, hash do PDF, cidade da edição e identificação da obra devem convergir.
+Qualquer divergência fica visível com o motivo. As decisões humanas e o
+diário de cadastro prevalecem durante a conferência. O procedimento está
+documentado no [ADR-001](../docs/ADR-001-motor-tombo-cooperativo-chicago.md).
+
 ---
 
 ## Decisões tomadas e por quê
