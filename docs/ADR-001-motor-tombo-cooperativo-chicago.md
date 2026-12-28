@@ -22,11 +22,13 @@ tratamento do tipo documental e da edição.
 O fornecedor publica a revisão fechada depois de concluir os arquivos. O
 `00_MANIFESTO_VIA_EXPRESSA.json` declara `contrato_pacote` igual a
 `pacote_pre_preparado_v1`, o identificador do lote, a revisão e os itens. Cada
-item tem tombo único, estado `apto` ou `revisar`, motivos quando aplicáveis e
+item tem tombo único, estado `apto`, `revisar` ou `outro_tipo`, motivos quando aplicáveis e
 referências estruturadas `pdf`, `capa` e `ficha`. Cada referência traz
 `caminho_relativo`, `tamanho_bytes`, `sha256` e, na origem Drive, `drive_id`.
 Os arquivos ocupam a raiz do lote, `_capas` e `_metadados`, respectivamente.
 Manifestos legados do piloto são aceitos e identificados no relatório.
+O estado `outro_tipo` mantém o motivo e o destino sugerido no relatório e
+fica fora da validação de candidatos a cadastro como livro.
 
 O comando aceita pasta local ou montada e, opcionalmente, um remoto rclone
 já configurado. O adaptador rclone lista o inventário, verifica IDs e tamanhos

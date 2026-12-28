@@ -81,6 +81,17 @@ class ViaExpressaTest(unittest.TestCase):
         self.assertEqual(resultado["itens"][0]["motivos"], ["indicativo_secao_de_resenhas"])
         amostra.assert_not_called()
 
+    def test_outro_tipo_preserva_destino_e_referencias_sem_validar_como_livro(self):
+        self.item.update(estado="outro_tipo", motivos=["outro_tipo:resenha"],
+                         fila_destino="artigos", proximo_passo="conferir autoria")
+        resultado, amostra = self.simular()
+        self.assertEqual(resultado["totais"], {"itens": 1, "aptos": 0, "revisar": 0,
+                                                "outro_tipo": 1, "cadastros": 0})
+        self.assertEqual(resultado["itens"][0]["fila_destino"], "artigos")
+        self.assertEqual(resultado["itens"][0]["motivos"], ["outro_tipo:resenha"])
+        self.assertFalse(resultado["arquivos_sem_referencia"])
+        amostra.assert_not_called()
+
     def test_hash_diferente_bloqueia(self):
         self.pdf.write_bytes(self.pdf.read_bytes().replace(b"teste", b"troca"))
         resultado, amostra = self.simular()

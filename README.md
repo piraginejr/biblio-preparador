@@ -32,8 +32,9 @@ Windows ainda não tem instalador; Mac Intel requer adaptação e validação.
 Com Poppler e Pillow disponíveis, aponte o motor para a pasta que contém
 `00_MANIFESTO_VIA_EXPRESSA.json`, inclusive uma pasta do Google Drive montada
 no computador. O comando testa os itens declarados aptos, lista pendências e
-grava um relatório fora do lote. Os itens já marcados para revisão mantêm seus
-motivos. O Drive pode baixar sob demanda os arquivos lidos no teste.
+grava um relatório fora do lote. Os itens em revisão e os materiais classificados
+como `outro_tipo` mantêm seus motivos e destinos no relatório. O Drive pode
+baixar sob demanda os arquivos lidos no teste.
 
 ```bash
 PYTHONPYCACHEPREFIX=/private/tmp/biblio-pycache python3 \

@@ -288,17 +288,21 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
             tombo = texto(item.get("tombo_id"))
             estado = item.get("estado", "apto" if legado else None)
             registro.update(tombo_id=tombo, estado_manifesto=estado, arquivo=texto(item.get("arquivo")))
-            if not tombo or tombos[tombo] != 1 or estado not in ("apto", "revisar"):
+            if not tombo or tombos[tombo] != 1 or estado not in ("apto", "revisar", "outro_tipo"):
                 raise ValueError("tombo ausente, repetido ou estado inválido")
             arquivos, hashes = referencias(origem, item, legado)
             usados.update(arquivos.values())
             declarados[hashes["pdf"]] += 1
             registro["sha256_pdf"] = hashes["pdf"]
-            if estado == "revisar":
+            if estado != "apto":
+                registro["estado"] = estado
                 motivos = item.get("motivos", [])
                 registro["motivos"] = [m for m in motivos if texto(m)] if isinstance(motivos, list) else []
                 if not registro["motivos"]:
-                    registro["motivos"] = [texto(item.get("motivo")) or "revisão indicada no manifesto"]
+                    registro["motivos"] = [texto(item.get("motivo")) or f"estado indicado no manifesto: {estado}"]
+                for campo in ("fila_destino", "conteudo_real_identificado", "proximo_passo", "evidencia_faltante"):
+                    if texto(item.get(campo)):
+                        registro[campo] = texto(item[campo])
                 continue
             candidatos.append((item, arquivos, hashes, registro))
         except (OSError, ValueError, UnicodeError) as exc:
@@ -349,13 +353,16 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
         pendencia_revisao = "A revisão do manifesto não pôde ser confirmada ao final."
     encontrados = origem.inventario() - {PurePosixPath(MANIFESTO)}
     contagem = Counter(r["estado"] for r in resultados)
+    totais = {"itens": len(resultados), "aptos": contagem["apto"],
+              "revisar": contagem["revisar"], "cadastros": 0}
+    if contagem["outro_tipo"]:
+        totais["outro_tipo"] = contagem["outro_tipo"]
     return {
         "modo": "simulacao", "lote": origem.nome, "manifesto_legado": legado,
         "revisao": dados.get("revisao_lote") or dados.get("gerado_em"),
         "revisao_confirmada": revisao_confirmada, "pendencia_revisao": pendencia_revisao,
         "manifesto_sha256": hashlib.sha256(bruto).hexdigest(),
-        "totais": {"itens": len(resultados), "aptos": contagem["apto"],
-                   "revisar": contagem["revisar"], "cadastros": 0},
+        "totais": totais,
         "desviados_manifesto_legado": dados.get("desviados_para_esteira_normal", []) if legado else [],
         "arquivos_sem_referencia": sorted(str(p) for p in encontrados - usados),
         "itens": resultados,
