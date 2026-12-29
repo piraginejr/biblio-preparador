@@ -155,6 +155,7 @@ class Job:
     etapa_atual: str = ""
     linhas: List[str] = field(default_factory=list)
     codigo_saida: Optional[int] = None
+    exclusivo: bool = False
 
     def log(self, texto: str) -> None:
         for linha in str(texto).splitlines() or [""]:
@@ -180,9 +181,13 @@ class JobManager:
         self._jobs: Dict[str, Job] = {}
         self._lock = threading.Lock()
 
-    def iniciar(self, nome: str, etapas: Iterable[Etapa], cwd: pathlib.Path = BASE) -> Job:
-        job = Job(id=str(uuid.uuid4()), nome=nome)
+    def iniciar(self, nome: str, etapas: Iterable[Etapa], cwd: pathlib.Path = BASE,
+                *, exclusivo: bool = False) -> Job:
+        job = Job(id=str(uuid.uuid4()), nome=nome, exclusivo=exclusivo)
         with self._lock:
+            if any(j.estado == "rodando" and (exclusivo or j.exclusivo)
+                   for j in self._jobs.values()):
+                raise RuntimeError("Aguarde a tarefa ativa terminar.")
             self._jobs[job.id] = job
         thread = threading.Thread(
             target=self._executar_etapas, args=(job, list(etapas), cwd),

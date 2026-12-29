@@ -4,11 +4,12 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
 import via_expressa
+import via_expressa_envio as envio
 
 
 class ViaExpressaTest(unittest.TestCase):
@@ -185,6 +186,65 @@ class ViaExpressaTest(unittest.TestCase):
             )
         self.assertFalse(resultado["revisao_confirmada"])
         self.assertEqual(resultado["totais"]["cadastros"], 0)
+
+    def teste_envio_setup(self):
+        raiz = self.lote.parent / "livros"
+        relatorio, _ = self.simular(raiz)
+        self.assertEqual(relatorio["totais"]["aptos"], 1)
+        envio.salvar(envio.controle_lote(raiz, str(self.lote)) / "validacao.json", relatorio)
+        return raiz, str(self.lote), relatorio["manifesto_sha256"]
+
+    def test_envio_bloqueia_revisao_alterada(self):
+        raiz, origem, sha = self.teste_envio_setup()
+        (self.lote / via_expressa.MANIFESTO).write_text("{}", encoding="utf-8")
+        with patch("via_expressa.carregar_motor") as motor:
+            with self.assertRaisesRegex(ValueError, "manifesto mudou"):
+                envio.enviar_lote(raiz, origem, sha)
+            motor.assert_not_called()
+
+    def test_retoma_sem_repetir_envio_e_preserva_revisao(self):
+        raiz, origem, sha = self.teste_envio_setup()
+        api = Mock()
+        sessao = Mock()
+        api.criar_sessao_api.return_value = unittest.mock.MagicMock()
+        api.criar_sessao_api.return_value.__enter__.return_value = sessao
+        with patch("via_expressa.carregar_motor", return_value=api), patch.object(
+                envio, "cadastrar", return_value={"estado": "cadastrado", "id": 123}) as cadastrar:
+            envio.enviar_lote(raiz, origem, sha)
+            envio.enviar_lote(raiz, origem, sha)
+            cadastrar.assert_called_once()
+        estado = envio.estado(raiz, origem)
+        self.assertEqual(0, estado["pendentes"])
+        self.assertEqual({"cadastrado": 1}, estado["enviados"])
+
+    def test_diario_oficial_impede_novo_cadastro_apos_validacao(self):
+        raiz, origem, sha = self.teste_envio_setup()
+        digest = self.ficha["hash_pdf_preparado"]
+        envio.salvar(raiz / "_controle" / "envios-api.json",
+                     {"envios": {digest: {"estado": "cadastrado", "id_remoto": 111}}})
+        api = unittest.mock.MagicMock()
+        with patch("via_expressa.carregar_motor", return_value=api), patch.object(
+                envio, "cadastrar") as cadastrar:
+            envio.enviar_lote(raiz, origem, sha)
+            cadastrar.assert_not_called()
+        self.assertEqual({"ja_cadastrado": 1}, envio.estado(raiz, origem)["enviados"])
+
+    def test_cadastro_oficial_recebe_ficha_validada_e_checa_duplicidade(self):
+        self.simular()
+        raiz = self.lote.parent / "livros"
+        raiz.mkdir()
+        via = via_expressa.OrigemLocal(self.lote)
+        api = via_expressa.carregar_motor("api_teste_via", "enviar-livro-api.py")
+        sessao = Mock()
+        with patch("validacao_bibliografica.auditar", return_value=[]), patch.object(
+                via_expressa, "amostrar_pdf", return_value={"paginas": 42}), patch.object(
+                api, "consultar_livro", return_value={"encontrado": False}), patch.object(
+                api, "enviar", return_value={"estado": "cadastrado", "id_remoto": 200,
+                                            "datacriacao": "2026-12-29"}) as enviar:
+            r = envio.cadastrar(self.item, via, via.manifesto(), raiz, api, None, sessao, "teste")
+            self.assertEqual(200, r["id"])
+            self.assertTrue(enviar.call_args.kwargs["realmente"])
+            self.assertFalse(enviar.call_args.args[0].exists())
 
 
 if __name__ == "__main__":

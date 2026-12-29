@@ -11,8 +11,10 @@ import json
 import mimetypes
 import os
 import pathlib
+import re
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import tempfile
@@ -23,6 +25,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import biblio_app_service as svc
 import consultar_claude
+import via_expressa_envio as expressa
+import via_expressa_limpeza as limpeza
 
 PORTA_PADRAO = 65087
 APP_ID = "biblio-preparador-visual"
@@ -33,7 +37,9 @@ VERSAO_MOTOR = hashlib.sha256(b''.join(
     (_BASE_MOTOR / nome).read_bytes() for nome in
     ('biblio_app_visual.py', 'preparar-livros.py', 'biblioteca-local.py',
      'enviar-livro-api.py', 'consultar_apple.py', 'piloto-apple-bibliografia.swift',
-     'revisao-visual.py', 'validacao_bibliografica.py', 'consultar_claude.py'))).hexdigest()[:16]
+     'revisao-visual.py', 'validacao_bibliografica.py', 'consultar_claude.py',
+     'biblio_app_service.py', 'via_expressa.py', 'via_expressa_envio.py',
+     'via_expressa_limpeza.py'))).hexdigest()[:16]
 
 
 HTML = r"""<!doctype html>
@@ -192,6 +198,32 @@ HTML = r"""<!doctype html>
     </section>
 
     <section class="screen" id="enviar">
+      <div class="panel" style="margin-bottom:16px">
+        <h2>Via Expressa do Drive</h2>
+        <div class="actions">
+          <label for="expressaBase">Pasta dos lotes</label>
+          <input id="expressaBase" type="text" style="flex:1;min-width:16em" placeholder="remoto:caminho ou pasta local">
+          <button class="secondary" onclick="listarExpressa()">listar lotes</button>
+        </div>
+        <div class="actions" style="margin-top:10px">
+          <label for="expressaLote">Lote</label>
+          <select id="expressaLote" onchange="estadoExpressa(this.value)" style="flex:1"></select>
+          <button id="expressaValidar" onclick="iniciarExpressa('validar')" disabled>validar lote</button>
+          <button id="expressaEnviar" class="warn" onclick="confirmarExpressa()" disabled>enviar aptos</button>
+          <a id="expressaRelatorio" hidden>relatório</a>
+          <a id="expressaEnvio" hidden>resultados de envio</a>
+        </div>
+        <p id="expressaResumo" role="status" class="muted">Selecione um lote preparado para validar.</p>
+        <details>
+          <summary>Chave da API neste Mac</summary>
+          <div class="actions">
+            <label for="expressaChave">Chave</label>
+            <input id="expressaChave" type="password" autocomplete="off">
+            <button class="secondary" onclick="guardarChaveExpressa()">guardar no Chaves do macOS</button>
+          </div>
+          <p id="expressaChaveEstado" role="status" class="muted"></p>
+        </details>
+      </div>
       <div class="two">
         <div class="panel">
           <h2>Enviar para o Biblio</h2>
@@ -199,9 +231,16 @@ HTML = r"""<!doctype html>
           <div class="list">
             <div class="row"><div class="icon">✓</div><div><b>Simular envio unificado</b><br><span class="muted">Mostra a fila realmente selecionável para envio, sem cadastrar.</span></div><button onclick="iniciarJob('simular_envio')">simular</button></div>
             <div class="row"><div class="icon">↑</div><div><b>Enviar fila pronta</b><br><span class="muted">Envia somente o que está pendente na fila: livros, documentos, acadêmicos e revistas.</span></div><button class="warn" onclick="confirmarEnviar()">enviar agora</button></div>
-            <div class="row"><div class="icon">🧹</div><div><b>Liberar espaço</b><br><span class="muted">Simula ou move cadastrados/duplicados/descartes para a Lixeira.</span></div><button class="secondary" onclick="iniciarJob('simular_limpeza')">simular</button></div>
-            <div class="row"><div class="icon">🗑</div><div><b>Executar limpeza</b><br><span class="muted">Pede confirmação antes de mover arquivos.</span></div><button class="danger" onclick="confirmarLimpeza()">liberar</button></div>
           </div>
+          <h3>Limpar PDFs com backup conferido</h3>
+          <label for="catalogoBackup">Pasta de backup do Catálogo</label>
+          <input id="catalogoBackup" type="text" style="width:100%" placeholder="remoto:caminho/Catalogo ou pasta local">
+          <div class="actions">
+            <button class="secondary" onclick="iniciarLimpezaBackup('limpeza_previa')">simular limpeza</button>
+            <button id="limpezaBackupExecutar" class="danger" onclick="confirmarLimpeza()" disabled>mover para a Lixeira</button>
+            <a href="/api/via-expressa?relatorio=limpeza" id="limpezaBackupRelatorio" hidden>prévia detalhada</a>
+          </div>
+          <p id="limpezaBackupResumo" class="muted" role="status"></p>
         </div>
         <div class="panel">
           <h2>Progresso do envio</h2>
@@ -279,12 +318,18 @@ function mostrar(id){
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.screen === id));
   if(location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
   if(id === 'concluir') carregarStatus();
+  if(id === 'enviar' && !$('expressaBase').value) configurarExpressa();
   if(id === 'revisar') carregarStatus();
 }
 async function api(path, body){
   const opt = body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {};
   const r = await fetch(path, opt);
-  if(!r.ok) throw new Error(await r.text());
+  if(!r.ok) {
+    const erro = await r.text();
+    let motivo;
+    try { motivo = JSON.parse(erro).erro; } catch(e) {}
+    throw new Error(motivo || erro);
+  }
   return await r.json();
 }
 function renderStats(data, alvo){
@@ -364,14 +409,133 @@ function confirmarEnviar(){
     acao: () => iniciarJob('enviar_tudo')
   });
 }
-function confirmarLimpeza(){
+let loteExpressa = '';
+let resumoExpressa = {};
+async function configurarExpressa(){
+  try {
+    const dados = await api('/api/via-expressa');
+    renderizarLimpezaBackup(dados.limpeza || {}, dados.catalogo);
+    if (!$('expressaBase').value) $('expressaBase').value = dados.base || '';
+    if (dados.job_id && !jobAtual) {
+      jobAtual = dados.job_id;
+      atualizarJob();
+    }
+    if (dados.ultima && !loteExpressa) loteExpressa = dados.ultima;
+    if (dados.base && !$('expressaLote').options.length) await listarExpressa();
+  } catch(e) { $('expressaResumo').textContent = e.message; }
+}
+async function listarExpressa(){
+  $('expressaResumo').textContent = 'Listando lotes…';
+  try {
+    const dados = await api('/api/via-expressa', {acao:'listar', base:$('expressaBase').value});
+    const select = $('expressaLote');
+    select.replaceChildren(new Option('Selecione um lote', ''));
+    for(const origem of dados.lotes) select.add(new Option(origem.split('/').pop(), origem));
+    select.value = dados.lotes.includes(loteExpressa) ? loteExpressa : '';
+    await estadoExpressa(select.value);
+    if (!dados.lotes.length) $('expressaResumo').textContent = 'Nenhum lote encontrado nessa pasta.';
+  } catch(e) { $('expressaResumo').textContent = e.message; }
+}
+async function estadoExpressa(origem){
+  loteExpressa = origem;
+  resumoExpressa = {};
+  $('expressaValidar').disabled = !origem;
+  $('expressaEnviar').disabled = true;
+  $('expressaRelatorio').hidden = true;
+  $('expressaEnvio').hidden = true;
+  if (!origem) {
+    $('expressaResumo').textContent = 'Selecione um lote preparado para validar.';
+    return;
+  }
+  try {
+    const consulta = '?origem=' + encodeURIComponent(origem);
+    const dados = await api('/api/via-expressa' + consulta);
+    if (origem !== loteExpressa) return;
+    resumoExpressa = dados.estado || {};
+    const d = resumoExpressa;
+    if (!d.relatorio) {
+      $('expressaResumo').textContent = 'Este lote ainda precisa ser validado.';
+      return;
+    }
+    const t = d.totais;
+    const e = d.enviados || {};
+    const totalEnvio = Object.values(e).reduce((a,b)=>a+b,0);
+    $('expressaResumo').textContent =
+      `Revisão ${d.revisao || 'sem data'}. ${t.aptos} aptos, ${t.revisar} em revisão, ${t.outro_tipo || 0} de outros tipos. ` +
+      `${(t.ja_cadastrado || 0) + (e.cadastrado || 0) + (e.ja_cadastrado || 0)} cadastrados, ` +
+      `${e.correspondencia || 0} com correspondência no catálogo, ${e.revisar || 0} bloqueados no envio e ${d.pendentes} por enviar. ` +
+      (d.motivo_bloqueio || (d.ultimo_erro ? `Última interrupção em ${d.ultimo_erro.tombo}: ${d.ultimo_erro.motivo}` : ''));
+    $('expressaRelatorio').href = '/api/via-expressa' + consulta + '&relatorio=validacao';
+    $('expressaRelatorio').hidden = false;
+    $('expressaEnvio').href = '/api/via-expressa' + consulta + '&relatorio=envio';
+    $('expressaEnvio').hidden = !totalEnvio && !d.ultimo_erro;
+    $('expressaEnviar').textContent = totalEnvio || d.ultimo_erro ? 'retomar envio' : 'enviar aptos';
+    $('expressaEnviar').disabled = !d.pendentes || !!d.motivo_bloqueio;
+  } catch(e) { $('expressaResumo').textContent = e.message; }
+}
+async function guardarChaveExpressa(){
+  const input = $('expressaChave');
+  if (!input.value.trim()) return;
+  try {
+    await api('/api/via-expressa', {acao:'guardar_chave', chave:input.value.trim()});
+    input.value = '';
+    $('expressaChaveEstado').textContent = 'Chave guardada no Chaves do macOS.';
+  } catch(e) { $('expressaChaveEstado').textContent = e.message; }
+}
+function confirmarExpressa(){
+  const {lote, revisao, pendentes, sha} = resumoExpressa;
+  const origem = loteExpressa;
   abrirModal({
-    titulo: 'Liberar espaço local?',
-    texto: 'Materiais resolvidos e resíduos comprovados do ciclo serão movidos para a Lixeira somente na área temporária do Biblio. Os originais externos da nuvem nunca serão apagados. Pendências permanecem preservadas.',
-    alerta: 'Metadados, IDs, hashes e histórico serão preservados.',
-    confirmarTexto: 'Sim, liberar espaço',
-    classe: 'danger',
-    acao: () => iniciarJob('executar_limpeza')
+    titulo: 'Cadastrar livros no Biblio?',
+    texto: `${lote} · revisão ${revisao || 'sem data'} · até ${pendentes} livros aptos pendentes.`,
+    alerta:'O motor consulta o catálogo e registra o resultado de cada livro.',
+    confirmarTexto:'Sim, iniciar envio',
+    acao:()=>iniciarExpressa('enviar', origem, sha)
+  });
+}
+async function iniciarExpressa(acao, origem=loteExpressa, sha){
+  try {
+    const dados = await api('/api/via-expressa', {acao, origem, sha});
+    jobAtual = dados.job_id;
+    $('expressaValidar').disabled = true;
+    $('expressaEnviar').disabled = true;
+    atualizarJob();
+  } catch(e) { $('expressaResumo').textContent = e.message; }
+}
+let previaLimpeza = {};
+function renderizarLimpezaBackup(dados, catalogo){
+  previaLimpeza = dados;
+  if (!$('catalogoBackup').value) $('catalogoBackup').value = dados.catalogo || catalogo || '';
+  const podeExecutar = dados.sha && dados.aptos > dados.movidos &&
+      $('catalogoBackup').value === dados.catalogo;
+  $('limpezaBackupExecutar').disabled = !podeExecutar;
+  $('limpezaBackupRelatorio').hidden = !dados.sha;
+  $('limpezaBackupResumo').textContent = dados.sha ?
+      `${dados.aptos} PDFs com backup conferido, ${dados.pendentes} mantidos e ${dados.movidos} movidos. ` +
+      `${(dados.bytes / 1000000).toFixed(1)} MB na prévia.` : 'Gere uma prévia antes de mover cópias locais.';
+}
+$('catalogoBackup').addEventListener('input', ()=>{
+  $('limpezaBackupExecutar').disabled = !previaLimpeza.sha ||
+    previaLimpeza.aptos <= previaLimpeza.movidos ||
+    $('catalogoBackup').value !== previaLimpeza.catalogo;
+});
+async function iniciarLimpezaBackup(acao, sha){
+  try {
+    const dados = await api('/api/via-expressa', {acao, catalogo:$('catalogoBackup').value, sha});
+    jobAtual = dados.job_id;
+    $('limpezaBackupExecutar').disabled = true;
+    atualizarJob();
+  } catch(e) { $('limpezaBackupResumo').textContent = e.message; }
+}
+function confirmarLimpeza(){
+  const {sha, aptos, movidos} = previaLimpeza;
+  abrirModal({
+    titulo:'Liberar PDFs locais?',
+    texto:`Mover até ${aptos - movidos} PDFs para a Lixeira do Mac.`,
+    alerta:'O motor volta a conferir o cadastro e a cópia no backup antes de mover cada PDF.',
+    confirmarTexto:'Mover PDFs para a Lixeira',
+    classe:'danger',
+    acao:()=>iniciarLimpezaBackup('limpeza_executar', sha)
   });
 }
 async function atualizarJob(){
@@ -383,7 +547,14 @@ async function atualizarJob(){
   $(map[2]).textContent = (data.linhas || []).join('\n');
   $(map[2]).scrollTop = $(map[2]).scrollHeight;
   $(map[3]).style.display = data.estado === 'rodando' ? 'block' : 'none';
-  if(data.estado === 'concluido' || data.estado === 'erro') carregarStatus();
+  if(data.estado === 'concluido' || data.estado === 'erro') {
+    carregarStatus();
+    if(data.nome.startsWith('Via Expressa')) {
+      estadoExpressa(loteExpressa);
+      const espaco = await api('/api/via-expressa');
+      renderizarLimpezaBackup(espaco.limpeza || {}, espaco.catalogo);
+    }
+  }
   if(data.estado === 'rodando') setTimeout(atualizarJob, 1200);
 }
 $('uploadForm').addEventListener('submit', async ev => {
@@ -443,6 +614,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == "/api/claude":
             self._json(consultar_claude.status())
+            return
+        if url.path == "/api/via-expressa":
+            self._via_expressa_get(url)
             return
         if url.path == "/api/consulta-relatorio":
             pasta = self.raiz / '_controle' / 'consultas-acervo'
@@ -504,6 +678,9 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, OSError, RuntimeError, AttributeError) as exc:
                 self._json({'erro': str(exc)}, 400)
             return
+        if url.path == "/api/via-expressa":
+            self._via_expressa_post()
+            return
         if url.path == "/api/action":
             tamanho = int(self.headers.get("Content-Length", "0"))
             dados = json.loads(self.rfile.read(tamanho) or b"{}")
@@ -516,6 +693,123 @@ class Handler(BaseHTTPRequestHandler):
             self._consultar_acervo()
             return
         self.send_error(404)
+
+    def _via_expressa_get(self, url):
+        try:
+            filtros = urllib.parse.parse_qs(url.query)
+            origem = filtros.get("origem", [""])[0]
+            config = expressa.ler(expressa.pasta_controle(self.raiz) / "origem.json", {})
+            estado = expressa.estado(self.raiz, origem)
+            relatorio = filtros.get("relatorio", [""])[0]
+            if relatorio:
+                if relatorio == "limpeza":
+                    arquivo = limpeza.plano_path(self.raiz)
+                elif estado and relatorio == "validacao":
+                    arquivo = expressa.controle_lote(self.raiz, origem) / "validacao.json"
+                elif estado and relatorio == "envio":
+                    arquivo = expressa.arquivo_envio(self.raiz, origem, estado["sha"])
+                else:
+                    self.send_error(404, "Relatório não encontrado")
+                    return
+                if not arquivo.is_file():
+                    self.send_error(404, "Relatório não encontrado")
+                    return
+                bruto = arquivo.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="via-expressa-{relatorio}.json"')
+                self.send_header("Content-Length", str(len(bruto)))
+                self.end_headers()
+                self.wfile.write(bruto)
+                return
+            job = svc.JOBS.ultimo()
+            self._json({"base": config.get("base", ""), "ultima": config.get("ultima", ""),
+                        "estado": estado, "limpeza": limpeza.status(self.raiz),
+                        "catalogo": config.get("catalogo", ""),
+                        "job_id": job.id if job and job.estado == "rodando"
+                        and job.nome.startswith("Via Expressa") else None})
+        except (ValueError, OSError, KeyError) as exc:
+            self._json({"erro": str(exc)}, 400)
+
+    def _via_expressa_post(self):
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        if (not re.fullmatch(r"(127\.0\.0\.1|localhost)(?::[0-9]+)?", host)
+                or (origin and origin != "http://" + host)
+                or self.headers.get("Content-Type", "").split(";")[0] != "application/json"):
+            self._json({"erro": "Requisição deve partir do próprio aplicativo."}, 403)
+            return
+        try:
+            tamanho = int(self.headers.get("Content-Length", "0"))
+            if not 0 < tamanho <= 8192:
+                raise ValueError("Requisição inválida")
+            dados = expressa.via.objeto(json.loads(self.rfile.read(tamanho)), "requisição")
+            acao = dados.get("acao")
+            if acao == "guardar_chave":
+                chave = expressa.via.texto(dados.get("chave"))
+                if not chave or len(chave) > 1024 or not chave.isprintable():
+                    raise ValueError("Informe uma chave válida.")
+                job = svc.JOBS.ultimo()
+                if job and job.estado == "rodando":
+                    raise RuntimeError("Aguarde a tarefa ativa terminar para trocar a chave.")
+                programa = ("import sys, via_expressa as v; "
+                            "v.carregar_motor('api_chaves','enviar-livro-api.py')"
+                            ".guardar_chave_chaves(sys.stdin.read())")
+                proc = subprocess.run([sys.executable, "-c", programa], input=chave,
+                                      cwd=_BASE_MOTOR, text=True, capture_output=True,
+                                      env=svc.ambiente_app(), timeout=35)
+                if proc.returncode != 0:
+                    raise ValueError("Não foi possível guardar a chave no Chaves do macOS.")
+                self._json({"ok": True})
+                return
+            if acao == "listar":
+                base = expressa.normalizar_origem(dados.get("base"))
+                lotes = expressa.listar_lotes(base)
+                caminho = expressa.pasta_controle(self.raiz) / "origem.json"
+                config = expressa.ler(caminho, {})
+                expressa.salvar(caminho, {**config, "base": base})
+                self._json({"lotes": lotes})
+                return
+            if acao in ("limpeza_previa", "limpeza_executar"):
+                catalogo = expressa.normalizar_origem(dados.get("catalogo"))
+                comando = svc.python_cmd(
+                    "via_expressa_limpeza.py", "simular" if acao == "limpeza_previa" else "executar",
+                    "--raiz", str(self.raiz), "--catalogo", catalogo)
+                if acao == "limpeza_executar":
+                    sha = expressa.via.digest(dados.get("sha"))
+                    previa = limpeza.status(self.raiz)
+                    if (previa.get("sha") != sha or previa.get("catalogo") != catalogo
+                            or previa["aptos"] <= previa["movidos"]):
+                        raise ValueError("Gere uma prévia com PDFs conferidos antes de continuar.")
+                    comando.extend(["--sha", sha])
+                titulo = "Via Expressa · Limpeza com backup"
+                job = svc.JOBS.iniciar(titulo, [svc.Etapa(titulo, comando)], exclusivo=True)
+                caminho = expressa.pasta_controle(self.raiz) / "origem.json"
+                expressa.salvar(caminho, {**expressa.ler(caminho, {}), "catalogo": catalogo})
+                self._json({"job_id": job.id})
+                return
+            if acao not in ("validar", "enviar"):
+                raise ValueError("Ação da Via Expressa desconhecida")
+            origem = expressa.normalizar_origem(dados.get("origem"))
+            comando = svc.python_cmd("via_expressa_envio.py", acao, "--raiz", str(self.raiz),
+                                     "--origem", origem)
+            titulo = "Via Expressa · Validação"
+            if acao == "enviar":
+                sha = expressa.via.digest(dados.get("sha"))
+                estado = expressa.estado(self.raiz, origem)
+                if (estado.get("sha") != sha or estado.get("motivo_bloqueio")
+                        or not estado.get("pendentes")):
+                    raise ValueError("Selecione uma revisão validada com livros pendentes.")
+                comando.extend(["--sha", sha])
+                titulo = "Via Expressa · Envio"
+            job = svc.JOBS.iniciar(titulo, [svc.Etapa(titulo, comando)], exclusivo=True)
+            caminho = expressa.pasta_controle(self.raiz) / "origem.json"
+            expressa.salvar(caminho, {**expressa.ler(caminho, {}), "ultima": origem})
+            self._json({"job_id": job.id})
+        except subprocess.TimeoutExpired:
+            self._json({"erro": "O Chaves do macOS não respondeu a tempo."}, 400)
+        except (ValueError, OSError, RuntimeError, KeyError) as exc:
+            self._json({"erro": str(exc)}, 400)
 
     def _action(self, action: str):
         try:
