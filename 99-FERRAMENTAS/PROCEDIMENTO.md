@@ -226,6 +226,17 @@ Qualquer divergência fica visível com o motivo. As decisões humanas e o
 diário de cadastro prevalecem durante a conferência. O procedimento está
 documentado no [ADR-001](../docs/ADR-001-motor-tombo-cooperativo-chicago.md).
 
+No cadastro pela API, o remetente preenche `datacriacao` com o dia do envio
+em Curitiba (`YYYY-MM-DD`). O campo `data` continua sendo a data de publicação
+e a edição de um registro existente preserva sua data de criação. O diário
+guarda o valor enviado.
+
+O limite informado para o PDF na API é 200 MB. Para PDFs acima de 50 MB, o
+remetente pode usar uma cópia temporária recomprimida pelo qpdf quando ela
+ficar menor e conservar a contagem e o texto pesquisável das páginas. Se a
+recompressão falhar, o remetente usa o PDF preparado dentro do limite. O
+diário registra o hash e o tamanho dos bytes de PDF efetivamente enviados.
+
 ---
 
 ## Decisões tomadas e por quê

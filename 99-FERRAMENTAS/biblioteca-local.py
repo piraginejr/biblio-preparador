@@ -62,12 +62,9 @@ PASTAS = {
     "preparados": "_preparados-envio",
 }
 VERSAO_CATALOGO = 1
-# A partir de 50 MB sempre tentamos reduzir o arquivo. Esse valor nao e mais
-# impedimento de envio: o limite efetivo informado para o PHP em producao e
-# 500M. A aplicacao do servidor aceita ate 50G, mas o menor teto da cadeia e
-# o que governa a transferencia HTTP.
-LIMITE_OTIMIZACAO_BYTES = 50_000_000
-LIMITE_ENVIO_BYTES = 500_000_000
+# Compartilha os limites do remetente com a esteira local.
+LIMITE_OTIMIZACAO_BYTES = api_envio.LIMITE_OTIMIZACAO_BYTES
+LIMITE_ENVIO_BYTES = api_envio.LIMITE_ENVIO_BYTES
 # Três passes são suficientes para decidir se a API de 50 MB pode receber o
 # arquivo. PDFs extensos tornavam cinco regravações integrais muito caras.
 # A resolução monocromática permanece no dobro da resolução de cor para
@@ -609,7 +606,7 @@ def otimizar_pdf_sem_perdas(fonte, destino, progresso=None):
                                        saida.stat().st_size)
             medida.update({"disponivel": True, "metodo": "qpdf sem perdas"})
             # So promovemos uma copia que de fato economize espaco. Acima de
-            # 50 MB ela ainda e valida para envio, desde que caiba nos 500 MB.
+            # 50 MB ela ainda e valida para envio, desde que caiba no limite da API.
             if (medida["contraproducente"]
                     or saida.stat().st_size > LIMITE_ENVIO_BYTES):
                 medida["resultado"] = ("contraproducente" if
@@ -1097,7 +1094,7 @@ def preparar_pdf_automaticamente(c, origem, digest, paginas=None,
                     str(fonte), paginas, progresso=progresso_diagnostico)
             else:
                 # A tentativa foi registrada, mas o original pesquisavel e a
-                # melhor copia segura. Ele segue normalmente se couber em 500 MB.
+                # melhor copia segura. Ele segue normalmente se couber no limite da API.
                 acoes.append(
                     "original preservado após compactação contraproducente"
                     if compactacao_contraproducente else

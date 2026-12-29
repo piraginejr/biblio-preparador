@@ -36,6 +36,7 @@ def ambiente_app() -> Dict[str, str]:
     """
     env = os.environ.copy()
     caminhos = [
+        str(pathlib.Path(PYTHON).parent),
         "/opt/homebrew/bin",
         "/usr/local/bin",
         "/usr/bin",
