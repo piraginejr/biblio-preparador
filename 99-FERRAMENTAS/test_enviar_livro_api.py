@@ -4,6 +4,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 
@@ -20,9 +21,9 @@ class EnviarLivroApiTest(unittest.TestCase):
             original.write_bytes(b"PDF original")
 
             def criar_copia(comando, **kwargs):
-                destino = next(arg.split("=", 1)[1] for arg in comando
-                               if arg.startswith("-sOutputFile="))
-                pathlib.Path(destino).write_bytes(b"PDF")
+                self.assertEqual("qpdf", comando[0])
+                self.assertIn("--recompress-flate", comando)
+                pathlib.Path(comando[-1]).write_bytes(b"PDF")
 
             for assinatura_copia in ((b"p1", b"p2"), (b"p1",), (b"p1", b"outro")):
                 with self.subTest(assinatura_copia=assinatura_copia), \
@@ -99,6 +100,28 @@ class EnviarLivroApiTest(unittest.TestCase):
                 segundo=api.enviar(fp,realmente=True,chave='teste',sessao=sessao)
             self.assertEqual(primeiro['idempotency_key'],segundo['idempotency_key'])
             self.assertEqual(primeiro['idempotency_key'],sessao.post.call_args.kwargs['headers']['Idempotency-Key'])
+
+    def test_cadastro_registra_dia_do_envio_em_curitiba(self):
+        with tempfile.TemporaryDirectory() as td:
+            fp, _ = self.criar_ficha(pathlib.Path(td) / "livros", "data", "2026-11-01")
+            ficha = json.loads(fp.read_text())
+            ficha.update(data="1989", datacriacao="1999-01-01")
+            fp.write_text(json.dumps(ficha))
+            sessao = mock.Mock()
+            sessao.post.return_value.status_code = 201
+            sessao.post.return_value.json.return_value = {"id": 321}
+            instante = datetime(2026, 12, 30, 2, 30, tzinfo=timezone.utc)
+            with mock.patch.object(api, "verificar_titulo_para_cadastro", return_value={}), \
+                 mock.patch.object(api, "agora", return_value="2026-12-29T23:30:00"), \
+                 mock.patch.object(api, "datetime") as relogio:
+                relogio.now.side_effect = instante.astimezone
+                resultado = api.enviar(fp, realmente=True, chave="teste", sessao=sessao)
+            payload = sessao.post.call_args.kwargs["data"]
+            self.assertEqual("2026-12-29", payload["datacriacao"])
+            self.assertEqual("1989", payload["data"])
+            self.assertEqual(payload["datacriacao"], resultado["datacriacao"])
+            self.assertNotIn("datacriacao", api.montar_payload(ficha))
+            self.assertNotIn("created", payload)
 
     def test_erro_de_envio_e_motivo_sao_sincronizados_no_catalogo(self):
         with tempfile.TemporaryDirectory() as td:

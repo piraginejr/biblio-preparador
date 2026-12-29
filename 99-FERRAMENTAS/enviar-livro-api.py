@@ -27,6 +27,7 @@ import time
 import unicodedata
 from contextlib import contextmanager
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import validacao_bibliografica
 
 try:
@@ -47,11 +48,11 @@ FILAS_ESPECIFICAS = {
     "academico": "fila-cadastro-academico.json",
     "revistas": "fila-cadastro-revistas.json",
 }
-# Acima de 50 MB o preparador tenta reduzir o PDF, mas esse valor deixou de
-# ser um bloqueio. O PHP em producao aceita ate 500M; mantemos esse teto real
-# e conservador para evitar iniciar um upload que o servidor recusaria.
+# Acima de 50 MB, tenta reduzir o PDF sem alterar imagens ou OCR.
+# O administrador informou 200 MB para a API de produção.
 LIMITE_OTIMIZACAO_BYTES = 50_000_000
-LIMITE_ENVIO_BYTES = 500_000_000
+LIMITE_ENVIO_BYTES = 200_000_000
+FUSO_CURITIBA = ZoneInfo("America/Sao_Paulo")
 OPERADOR_EMAIL = "renan@pibcuritiba.org.br"
 REMETENTE_EMAIL = "piraginejr@gmail.com"
 IDIOMAS = {"por": "portugues", "spa": "espanhol",
@@ -677,7 +678,7 @@ def validar(ficha, pdf, capa, tipo_api="livro"):
         if assinatura_pdf != b"%PDF-":
             erros.append("o arquivo digital nao tem assinatura PDF")
         if pdf.stat().st_size > LIMITE_ENVIO_BYTES:
-            erros.append("o PDF excede o limite real de envio de 500 MB")
+            erros.append(f"o PDF excede o limite de envio de {LIMITE_ENVIO_BYTES / 1_000_000:.0f} MB")
         hash_esperado = ficha.get("hash_pdf_preparado", "")
         if hash_esperado and sha256(pdf) != hash_esperado:
             erros.append("a copia de envio mudou desde a preparacao")
@@ -1690,9 +1691,9 @@ def pdf_validado_para_envio(pdf):
         try:
             assinatura = assinatura_paginas_pdf(pdf)
             subprocess.run(
-                ["gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE",
-                 "-sDEVICE=pdfwrite", "-dPDFSETTINGS=/ebook",
-                 f"-sOutputFile={copia}", str(pdf)],
+                ["qpdf", "--object-streams=generate", "--compress-streams=y",
+                 "--recompress-flate", "--compression-level=9",
+                 "--deterministic-id", str(pdf), str(copia)],
                 check=True, timeout=180, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL)
             if (0 < copia.stat().st_size < tamanho
@@ -1785,8 +1786,6 @@ def enviar(ficha_path, realmente=False, chave="", sessao=None,
         "iniciado_em": agora(), "endpoint": ENDPOINT,
         "consulta_colisao_titulo": consulta_colisao,
     }
-    identidade = '|'.join((ENDPOINT, digest, registro['assinatura_ficha'], sha256(capa)))
-    registro['idempotency_key'] = 'biblio-cadastro-' + hashlib.sha256(identidade.encode()).hexdigest()
     if substituir_id is not None:
         registro['substitui_id'] = substituir_id
     controle["envios"][digest] = registro
@@ -1797,6 +1796,15 @@ def enviar(ficha_path, realmente=False, chave="", sessao=None,
                 pdf_envio.open("rb") as fp, capa.open("rb") as fc:
             registro["bytes_pdf_enviado"] = pdf_envio.stat().st_size
             registro["pdf_compactado_no_envio"] = pdf_envio != pdf
+            registro["sha256_pdf_enviado"] = sha256(pdf_envio) if pdf_envio != pdf else digest
+            # Curitiba usa America/Sao_Paulo. A data é operacional e fica fora
+            # da assinatura bibliográfica usada para reconhecer revisões.
+            registro["datacriacao"] = datetime.now(FUSO_CURITIBA).date().isoformat()
+            payload["datacriacao"] = registro["datacriacao"]
+            identidade = "|".join((ENDPOINT, digest, registro["assinatura_ficha"],
+                                   sha256(capa), registro["sha256_pdf_enviado"],
+                                   registro["datacriacao"]))
+            registro["idempotency_key"] = "biblio-cadastro-" + hashlib.sha256(identidade.encode()).hexdigest()
             salvar_json(controle_path, controle)
             resposta = sessao.post(
                 ENDPOINT, data=payload,
