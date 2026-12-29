@@ -44,7 +44,14 @@ PYTHONPYCACHEPREFIX=/private/tmp/biblio-pycache python3 \
 ```
 
 `--raiz-biblio` acrescenta a conferência do diário e das revisões humanas.
-O resultado indica elegibilidade local. O comando só oferece simulação.
+O comando acima indica elegibilidade local. No aplicativo Mac, abra **Enviar**
+e use **Via Expressa do Drive**. Informe a pasta que contém os lotes uma vez
+e escolha **Listar lotes**. Selecione um lote, valide, confira o relatório e
+confirme **Enviar aptos**. Se houver interrupção, selecione a mesma revisão
+e use **Retomar envio**. A origem também pode ser uma pasta do Drive
+montada no Mac. Para usar rclone, o remoto precisa estar configurado na
+máquina. A seção **Chave da API neste Mac** guarda a chave de cadastro no
+Chaves do macOS, quando necessário.
 
 Em máquinas com rclone autenticado, use `--origem-rclone "remoto:caminho/do/lote"`
 no lugar da pasta local. O motor confere os IDs e tamanhos disponíveis no Drive
