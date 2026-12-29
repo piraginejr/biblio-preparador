@@ -4372,7 +4372,7 @@ def organizar_residuos_entrada(c, residuos, originais_pendentes, historico_impor
     return operacao
 
 
-def liberar_espaco(raiz, executar=False, lixeira=None):
+def liberar_espaco(raiz, executar=False, lixeira=None, *, exibir=True):
     """Leva à Lixeira cadastros, duplicados e descartes confirmados."""
     c = inicializar(raiz)
     catalogo = carregar_catalogo(c)
@@ -4660,7 +4660,8 @@ def liberar_espaco(raiz, executar=False, lixeira=None):
             "mb": round(sum(a["bytes"] for a in plano["arquivos"]) / 1024 / 1024, 1),
         })
     if not executar:
-        print(json.dumps(resumo, ensure_ascii=False, indent=2))
+        if exibir:
+            print(json.dumps(resumo, ensure_ascii=False, indent=2))
         return resumo
 
     lixeira = pathlib.Path(lixeira).expanduser().resolve() if lixeira else (

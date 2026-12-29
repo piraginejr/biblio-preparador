@@ -226,6 +226,24 @@ Qualquer divergência fica visível com o motivo. As decisões humanas e o
 diário de cadastro prevalecem durante a conferência. O procedimento está
 documentado no [ADR-001](../docs/ADR-001-motor-tombo-cooperativo-chicago.md).
 
+No app, abra **Enviar → Via Expressa do Drive**, configure a pasta de lotes,
+liste as subpastas e valide o lote selecionado. O relatório registra a revisão,
+os itens aptos, as pendências e os materiais de outros tipos. O envio pede
+confirmação e usa apenas os itens aptos da revisão validada. O motor relê o
+manifesto durante o envio, baixa um trio por vez e consulta duplicidade antes
+do cadastro. **Retomar envio** preserva os resultados anteriores e consulta o
+diário oficial. Uma tentativa que já consta no diário e ainda exige
+conferência não é repetida automaticamente.
+
+Para limpar cópias de trabalho, informe a pasta de backup **Catálogo** em
+**Enviar**, gere a prévia e confirme a ação. O motor confere o ID remoto no
+diário e o SHA-256 do PDF dentro da pasta desse ID no backup. Antes de mover
+para a Lixeira, ele compara os dois arquivos novamente. O backup diário
+feito às 03h pode ainda não conter os livros enviados naquele dia. Esses
+PDFs ficam no Mac até aparecerem no Catálogo. A limpeza preserva fichas,
+capas, registros do diário e a origem na nuvem. Os trios lidos via rclone
+já são descartados do temporário ao terminar cada item.
+
 No cadastro pela API, o remetente preenche `datacriacao` com o dia do envio
 em Curitiba (`YYYY-MM-DD`). O campo `data` continua sendo a data de publicação
 e a edição de um registro existente preserva sua data de criação. O diário

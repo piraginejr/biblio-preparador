@@ -100,17 +100,38 @@ class OrigemLocal:
         yield self.raiz
 
 
+def validar_remoto(remoto):
+    if not re.fullmatch(r"[\w.][\w.-]*:[^:\x00-\x1f]*", remoto):
+        raise ValueError("origem rclone inválida; use remoto:caminho/do/lote")
+    caminho = PurePosixPath(remoto.split(":", 1)[1])
+    if caminho.is_absolute() or ".." in caminho.parts:
+        raise ValueError("caminho do lote remoto inválido")
+    return caminho
+
+
+def executar_rclone(*args, prazo):
+    binario = (os.environ.get("BIBLIO_RCLONE") or shutil.which("rclone")
+               or str(Path.home() / ".local/bin/rclone"))
+    try:
+        return subprocess.run(
+            [binario, "--contimeout", "10s", "--timeout", "30s",
+             "--retries", "2", "--low-level-retries", "2", *args],
+            check=True, capture_output=True, timeout=prazo,
+        ).stdout
+    except subprocess.CalledProcessError as exc:
+        detalhe = exc.stderr.decode(errors="replace")[-350:].strip()
+        raise ValueError(f"rclone {args[0]} falhou ({exc.returncode}): {detalhe}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"rclone {args[0]} excedeu {prazo}s") from exc
+
+
 class OrigemRclone:
     def __init__(self, remoto):
-        if not re.fullmatch(r"[\w.-]+:[^:\x00-\x1f]+", remoto):
-            raise ValueError("origem rclone inválida; use remoto:caminho/do/lote")
+        caminho = validar_remoto(remoto)
+        if not caminho.name:
+            raise ValueError("selecione a pasta de um lote")
         self.remoto = remoto.rstrip("/")
-        caminho = PurePosixPath(self.remoto.split(":", 1)[1])
-        if caminho.is_absolute() or ".." in caminho.parts:
-            raise ValueError("caminho do lote remoto inválido")
         self.nome = caminho.name
-        self.binario = (os.environ.get("BIBLIO_RCLONE") or shutil.which("rclone")
-                        or str(Path.home() / ".local/bin/rclone"))
         entradas = json.loads(self.executar(
             "lsjson", "--recursive", "--max-depth", "2", "--files-only", "--fast-list",
             self.remoto, prazo=90))
@@ -122,17 +143,7 @@ class OrigemRclone:
             self._arquivos[rel] = entrada
 
     def executar(self, *args, prazo):
-        try:
-            return subprocess.run(
-                [self.binario, "--contimeout", "10s", "--timeout", "30s",
-                 "--retries", "2", "--low-level-retries", "2", *args],
-                check=True, capture_output=True, timeout=prazo,
-            ).stdout
-        except subprocess.CalledProcessError as exc:
-            detalhe = exc.stderr.decode(errors="replace")[-350:].strip()
-            raise ValueError(f"rclone {args[0]} falhou ({exc.returncode}): {detalhe}") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise ValueError(f"rclone {args[0]} excedeu {prazo}s") from exc
+        return executar_rclone(*args, prazo=prazo)
 
     def manifesto(self):
         return self.executar("cat", f"{self.remoto}/{MANIFESTO}", prazo=50)
@@ -249,6 +260,45 @@ def amostrar_pdf(pdf, ficha, preparo):
     return {"paginas": paginas, "amostras_legiveis": len(amostras), "idioma_detectado": idioma}
 
 
+def revisoes_da_biblioteca(raiz):
+    arquivo = Path(raiz) / "_controle" / "revisoes-manuais.json"
+    if not arquivo.is_file():
+        return {}
+    return objeto(objeto(json.loads(arquivo.read_bytes()), "revisões").get("livros"),
+                  "livros revisados")
+
+
+def validar_trio(lote_local, item, arquivos, hashes, legado, api, preparo, revisoes):
+    from PIL import Image
+
+    locais = {papel: resolver(lote_local, str(rel), *ANEXOS[papel][1:])
+              for papel, rel in arquivos.items()}
+    ficha = conferir_ficha(lote_local, item, locais, hashes, legado)
+    for chave in {hashes["pdf"], texto(ficha.get("hash_sha256"))}:
+        revisao = revisoes.get(chave)
+        if revisao and (revisao.get("aprovado") is not True or any(
+            ficha.get(campo) != valor for campo, valor in revisao.get("campos", {}).items()
+        )):
+            raise ValueError("ficha depende de decisão da revisão humana local")
+    pdf, capa = locais["pdf"], locais["capa"]
+    if not legado:
+        for papel, arquivo in locais.items():
+            if arquivo.stat().st_size != item[papel]["tamanho_bytes"]:
+                raise ValueError(f"tamanho diverge após a leitura: {papel}")
+        if api.sha256(capa) != hashes["capa"]:
+            raise ValueError("SHA-256 da capa diverge do manifesto")
+    with Image.open(capa) as imagem:
+        if imagem.format != "JPEG":
+            raise ValueError("capa não é JPEG")
+        imagem.load()
+    erros = api.validar(ficha, pdf, capa)
+    if erros:
+        raise ValueError(" | ".join(erros))
+    amostra = amostrar_pdf(pdf, ficha, preparo)
+    ficha.update(pdf_preparado=str(pdf), capa=str(capa))
+    return ficha, amostra
+
+
 def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
     from PIL import Image
 
@@ -268,12 +318,12 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
     diario, revisoes = {}, {}
     if raiz_biblio:
         controle = Path(raiz_biblio) / "_controle"
-        diario = objeto(objeto(json.loads((controle / "envios-api.json").read_bytes()),
-                               "diário").get("envios"), "histórico")
-        arquivo_revisoes = controle / "revisoes-manuais.json"
-        if arquivo_revisoes.is_file():
-            revisoes = objeto(objeto(json.loads(arquivo_revisoes.read_bytes()),
-                                     "revisões").get("livros"), "livros revisados")
+        try:
+            dados_diario = json.loads((controle / "envios-api.json").read_bytes())
+        except FileNotFoundError:
+            dados_diario = {"envios": {}}
+        diario = objeto(objeto(dados_diario, "diário").get("envios"), "histórico")
+        revisoes = revisoes_da_biblioteca(raiz_biblio)
     entradas = dados["itens"]
     tombos = Counter(texto(i.get("tombo_id")) for i in entradas if isinstance(i, dict))
     declarados = Counter()
@@ -315,29 +365,14 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
             if declarados[hashes["pdf"]] != 1:
                 raise ValueError("mesmo PDF declarado mais de uma vez no lote")
             if hashes["pdf"] in diario:
+                anterior = diario[hashes["pdf"]]
+                if anterior.get("estado") == "cadastrado":
+                    registro.update(estado="ja_cadastrado", id_remoto=anterior.get("id_remoto"))
+                    continue
                 raise ValueError("PDF já consta no diário oficial da instalação; conferir estado")
             with origem.materializar(arquivos) as lote_local:
-                locais = {papel: resolver(lote_local, str(rel), *ANEXOS[papel][1:])
-                          for papel, rel in arquivos.items()}
-                ficha = conferir_ficha(lote_local, item, locais, hashes, legado)
-                for chave in {hashes["pdf"], texto(ficha.get("hash_sha256"))}:
-                    revisao = revisoes.get(chave)
-                    if revisao and (revisao.get("aprovado") is not True or any(
-                        ficha.get(campo) != valor for campo, valor in revisao.get("campos", {}).items()
-                    )):
-                        raise ValueError("ficha depende de decisão da revisão humana local")
-                pdf, capa = locais["pdf"], locais["capa"]
-                if not legado and api.sha256(capa) != hashes["capa"]:
-                    raise ValueError("SHA-256 da capa diverge do manifesto")
-                with Image.open(capa) as imagem:
-                    if imagem.format != "JPEG":
-                        raise ValueError("capa não é JPEG")
-                    imagem.load()
-                erros = api.validar(ficha, pdf, capa)
-                if erros:
-                    registro["motivos"].extend(erros)
-                    continue
-                registro["amostra_pdf"] = amostrar_pdf(pdf, ficha, preparo)
+                _, registro["amostra_pdf"] = validar_trio(
+                    lote_local, item, arquivos, hashes, legado, api, preparo, revisoes)
                 registro["estado"] = "apto"
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError,
                 Image.DecompressionBombError) as exc:
@@ -355,8 +390,9 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
     contagem = Counter(r["estado"] for r in resultados)
     totais = {"itens": len(resultados), "aptos": contagem["apto"],
               "revisar": contagem["revisar"], "cadastros": 0}
-    if contagem["outro_tipo"]:
-        totais["outro_tipo"] = contagem["outro_tipo"]
+    for estado in ("outro_tipo", "ja_cadastrado"):
+        if contagem[estado]:
+            totais[estado] = contagem[estado]
     return {
         "modo": "simulacao", "lote": origem.nome, "manifesto_legado": legado,
         "revisao": dados.get("revisao_lote") or dados.get("gerado_em"),
