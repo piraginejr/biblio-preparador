@@ -14,6 +14,32 @@ SPEC.loader.exec_module(api)
 
 
 class EnviarLivroApiTest(unittest.TestCase):
+    def test_compactacao_so_usa_copia_com_paginas_e_texto_equivalentes(self):
+        with tempfile.TemporaryDirectory() as td:
+            original = pathlib.Path(td) / "original.pdf"
+            original.write_bytes(b"PDF original")
+
+            def criar_copia(comando, **kwargs):
+                destino = next(arg.split("=", 1)[1] for arg in comando
+                               if arg.startswith("-sOutputFile="))
+                pathlib.Path(destino).write_bytes(b"PDF")
+
+            for assinatura_copia in ((b"p1", b"p2"), (b"p1",), (b"p1", b"outro")):
+                with self.subTest(assinatura_copia=assinatura_copia), \
+                        mock.patch.object(api, "LIMITE_OTIMIZACAO_BYTES", 1), \
+                        mock.patch.object(api.subprocess, "run", side_effect=criar_copia), \
+                        mock.patch.object(api, "assinatura_paginas_pdf",
+                                          side_effect=[(b"p1", b"p2"), assinatura_copia]):
+                    with api.pdf_validado_para_envio(original) as escolhido:
+                        if assinatura_copia == (b"p1", b"p2"):
+                            self.assertNotEqual(original, escolhido)
+                            self.assertEqual(b"PDF", escolhido.read_bytes())
+                        else:
+                            self.assertEqual(original, escolhido)
+                    if escolhido != original:
+                        self.assertFalse(escolhido.exists())
+                    self.assertEqual(b"PDF original", original.read_bytes())
+
     def test_placeholder_de_autor_nao_vai_para_a_api(self):
         for valor in ('[autor não identificado]','Autor desconhecido','Não identificado'):
             p=api.montar_payload({'titulo':'Documento','nmAutor0':valor,

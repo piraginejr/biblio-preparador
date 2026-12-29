@@ -22,8 +22,10 @@ import signal
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
+from contextlib import contextmanager
 from datetime import datetime
 import validacao_bibliografica
 
@@ -1656,6 +1658,56 @@ def atualizar_livro_por_id(ficha_path, id_remoto, realmente=False, chave='',
     return registro
 
 
+def assinatura_paginas_pdf(pdf):
+    """Identifica a contagem e o texto pesquisável de cada página."""
+    info = subprocess.check_output(
+        ["pdfinfo", str(pdf)], timeout=30, stderr=subprocess.DEVNULL)
+    contagem = re.search(rb"(?m)^Pages:\s+(\d+)", info)
+    if not contagem:
+        raise ValueError("contagem de páginas indisponível")
+    texto = subprocess.check_output(
+        ["pdftotext", "-layout", str(pdf), "-"], timeout=120,
+        stderr=subprocess.DEVNULL)
+    paginas = texto.removesuffix(b"\f").split(b"\f")
+    if len(paginas) != int(contagem.group(1)):
+        raise ValueError("o extrator não identificou todas as páginas")
+    return tuple(hashlib.sha256(b" ".join(pagina.split())).digest()
+                 for pagina in paginas)
+
+
+@contextmanager
+def pdf_validado_para_envio(pdf):
+    """Compacta para upload preservando o arquivo usado pelo catálogo."""
+    tamanho = pdf.stat().st_size
+    if tamanho <= LIMITE_OTIMIZACAO_BYTES:
+        yield pdf
+        return
+    print(f"  tentando compactar o PDF de {tamanho / 1_000_000:.1f} MB para envio",
+          flush=True)
+    with tempfile.TemporaryDirectory(prefix="biblio-upload-") as pasta:
+        copia = pathlib.Path(pasta) / pdf.name
+        escolhido = pdf
+        try:
+            assinatura = assinatura_paginas_pdf(pdf)
+            subprocess.run(
+                ["gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE",
+                 "-sDEVICE=pdfwrite", "-dPDFSETTINGS=/ebook",
+                 f"-sOutputFile={copia}", str(pdf)],
+                check=True, timeout=180, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+            if (0 < copia.stat().st_size < tamanho
+                    and assinatura_paginas_pdf(copia) == assinatura):
+                escolhido = copia
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        if escolhido == pdf:
+            print("  sem redução validada; usando o PDF preparado", flush=True)
+        else:
+            print(f"  PDF validado para envio: {escolhido.stat().st_size / 1_000_000:.1f} MB, "
+                  f"{len(assinatura)} páginas e texto pesquisável preservados", flush=True)
+        yield escolhido
+
+
 def enviar(ficha_path, realmente=False, chave="", sessao=None,
            tipo_api="livro", substituir_id=None):
     ficha_path = pathlib.Path(ficha_path).expanduser().resolve()
@@ -1741,7 +1793,11 @@ def enviar(ficha_path, realmente=False, chave="", sessao=None,
     salvar_json(controle_path, controle)
 
     try:
-        with pdf.open("rb") as fp, capa.open("rb") as fc:
+        with pdf_validado_para_envio(pdf) as pdf_envio, \
+                pdf_envio.open("rb") as fp, capa.open("rb") as fc:
+            registro["bytes_pdf_enviado"] = pdf_envio.stat().st_size
+            registro["pdf_compactado_no_envio"] = pdf_envio != pdf
+            salvar_json(controle_path, controle)
             resposta = sessao.post(
                 ENDPOINT, data=payload,
                 files={
