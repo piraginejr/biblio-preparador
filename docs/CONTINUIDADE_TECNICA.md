@@ -75,3 +75,14 @@ duplicidade, importador autorizado no servidor e eventual Mac Intel/Windows.
 
 O diário técnico é um registro versionável; conversas completas, evidências,
 acervo e estado de trabalho são mantidos separadamente e não vão ao GitHub.
+
+### Entrega automatizada (30/12/2026)
+
+O motor aprovado foi publicado e conferido em `46501b94` (Mac) e
+`55107272` (legado). A rotina permanente `scripts/revista_backup.py` gera
+entregas técnicas identificadas pelos hashes reais das branches e do motor,
+sem incluir o aprendizado privado. O LaunchAgent opcional verifica e retenta
+as cópias para o Dropbox e Kingston a cada cinco minutos após ativação única
+pelo responsável. O GitHub, a etapa de testes e a confirmação remota de cada
+destino continuam obrigatórios; a automação de cópia não substitui portanto
+o aceite bibliográfico ou as travas de revisão. Consultar `scripts/README.md`.

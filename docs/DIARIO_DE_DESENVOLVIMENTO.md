@@ -38,6 +38,29 @@ planejada ou programada. Registrar o resultado efetivo e o ponto de retomada.
   checkout Dropbox e prova dos backups. Continuar da base aprovada, não
   reconstruir o motor.
 
+### Confirmação da recuperação remota e automação da entrega
+
+- Publicação sem force verificada nas branches: Mac
+  `46501b94d45920fc7e92ce79165a080b429aaa38`, legado
+  `551072722a333a782c03f3f3cbfc6326d7e6d944`. `main` permaneceu
+  `a4fea951a7a5e824a7f2d3f839500d7e596b6c75`. As cinco fontes recuperadas
+  tiveram seus hashes Git comparados nos dois HEADs; os quatro arquivos
+  compartilhados da Via Expressa também ficaram idênticos nas duas branches.
+- O pacote-base aprovado corresponde integralmente aos 98 arquivos do motor
+  no HEAD Mac de recuperação (mais seu manifesto gerado). Cinco dicionários
+  da cópia ativa contêm aprendizado local distinto: preservados localmente,
+  não publicados nem usados no ZIP técnico. Nenhum cadastro foi modificado.
+- Criada a rotina `scripts/revista_backup.py` e a ativação voluntária de
+  LaunchAgent no Mac. A rotina gera ZIP sem acervo, confere SHA-256, copia
+  exclusivamente para destinos existentes, registra recibos e retenta cópias
+  quando o Kingston voltar. Seis testes automatizados em pastas temporárias
+  passaram; scripts shell foram verificados sintaticamente. A ativação real
+  exige que o responsável execute o ativador em seu ambiente autorizado.
+- Neste ambiente a escrita no SSD conectado e na pasta Dropbox local é
+  bloqueada pela configuração da sessão. Não afirmar que o backup no SSD
+  foi executado antes da conferência do recibo. A cópia Dropbox local não é
+  confirmação da nuvem. A rotina não envia commits automaticamente sem revisão.
+
 ## Modelo para a próxima sessão significativa
 
 - Data e objetivo:
