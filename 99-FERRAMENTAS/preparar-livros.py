@@ -1039,10 +1039,7 @@ def paginas_bibliograficas_vision(f, paginas, ate=6):
     provocar OCR integral nesse caso; basta complementar as paginas iniciais
     curtas, ignorando a capa (que ja possui leitor proprio).
     """
-    if not lercapa or not lercapa._ocr_vision:
-        return {}
-    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vision-ocr")
-    if sys.platform != "darwin" or not os.path.exists(helper):
+    if not lercapa or not hasattr(lercapa, "texto_da_capa"):
         return {}
 
     import tempfile
@@ -1064,9 +1061,7 @@ def paginas_bibliograficas_vision(f, paginas, ate=6):
                     ["pdftoppm", "-f", str(numero), "-l", str(numero),
                      "-r", "300", "-jpeg", "-singlefile", f, base],
                     capture_output=True, timeout=300)
-                # Vision continua sendo a primeira opção; se o macOS o
-                # recusar momentaneamente, o mesmo leitor cai para Tesseract
-                # em vez de perder silenciosamente a ficha catalográfica.
+                # Usa a mesma ordem da capa: Vision, RapidOCR e Tesseract.
                 linhas = lercapa.texto_da_capa(base + ".jpg")
             except Exception:
                 linhas = None
@@ -1248,7 +1243,7 @@ def paginas_sem_aviso_de_recuperacao(paginas):
 
 def rodar_ocr(f, destino, idioma="por+eng+spa", refazer=False, otimizar=3,
               progresso=None, forcar=False):
-    """Cria uma copia com Apple Vision OCR; nunca substitui o PDF recebido.
+    """Cria uma cópia pelo plugin de OCR, preservando o PDF recebido.
 
     --skip-text  : nao mexe em pagina que ja tem texto (o padrao)
     --redo-ocr   : descarta a camada existente e refaz (para OCR ruim)
@@ -1262,15 +1257,12 @@ def rodar_ocr(f, destino, idioma="por+eng+spa", refazer=False, otimizar=3,
     modo = "--force-ocr" if forcar else "--redo-ocr" if refazer else "--skip-text"
     plugin = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "apple-vision-ocr-plugin.py")
-    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "vision-ocr")
     progresso_path = tmp + ".progresso"
     MOTOR["erro_ocr"] = ""
     try:
-        if not os.path.isfile(plugin) or not os.access(helper, os.X_OK):
-            raise FileNotFoundError("motor Apple Vision nao instalado")
-        # O reconhecimento e exclusivamente do Apple Vision. OCRmyPDF apenas
-        # monta a camada invisivel e preserva a estrutura do documento.
+        if not os.path.isfile(plugin):
+            raise FileNotFoundError("plugin de OCR não instalado")
+        # O plugin escolhe o reconhecimento. OCRmyPDF monta a camada de texto.
         comando = ["ocrmypdf", "-l", idioma, "--plugin", plugin,
                    "--output-type", "pdf", modo,
                    "--rotate-pages", "--rotate-pages-threshold", "1",
@@ -6494,14 +6486,10 @@ TIPOS_CADASTRO_ESPECIFICO = {
 EXTENSOES_APRESENTACAO = {".ppt", ".pptx", ".pps", ".ppsx", ".odp"}
 
 
-def origem_e_apresentacao(arquivos_origem, nome_pdf=""):
-    """Reconhece a origem dos slides, inclusive em PDFs já convertidos."""
-    if any(pathlib.Path(str(p)).suffix.lower() in EXTENSOES_APRESENTACAO
-           for p in (arquivos_origem or [])):
-        return True
-    nome = pathlib.Path(nome_pdf).name
-    origem = re.search(r"(\.[a-z0-9]+)(?:\s*\(\d+\))?\.pdf$", nome, re.I)
-    return bool(origem and origem.group(1).lower() in EXTENSOES_APRESENTACAO)
+def origem_e_apresentacao(arquivos_origem):
+    """A procedência decide o tipo: quem veio de .pptx é apresentação."""
+    return any(pathlib.Path(str(p)).suffix.lower() in EXTENSOES_APRESENTACAO
+               for p in (arquivos_origem or []))
 
 
 def _revisao_define_tipo(rev):
@@ -6524,7 +6512,7 @@ def processar(caminho, usar_api=True, capa="", paginas=None,
     origem_word = any(pathlib.Path(str(p)).suffix.lower() in {
                          '.doc', '.docx', '.rtf', '.odt', '.fodt', '.sxw', '.txt'}
                       for p in arquivos_origem)
-    origem_apresentacao = origem_e_apresentacao(arquivos_origem, nome)
+    origem_apresentacao = origem_e_apresentacao(arquivos_origem)
 
     paginas = paginas if paginas is not None else paginas_pdftotext(caminho)
     diagnostico = diagnosticar_ocr(caminho, paginas)
@@ -6551,8 +6539,6 @@ def processar(caminho, usar_api=True, capa="", paginas=None,
     doc = metadados_pdf(caminho)
     tipo_preliminar, _ = tipo_documento_e_autor(
         t, paginas, metadados=doc, nome=nome, origem_word=origem_word)
-    if origem_apresentacao and not _revisao_define_tipo(rev):
-        tipo_preliminar = "apresentação"
 
     # Primeira chave bibliográfica: lê o EAN/ISBN na contracapa (e, se
     # necessário, na capa). Não é OCR e não impede livros antigos sem código.
@@ -6664,8 +6650,7 @@ def processar(caminho, usar_api=True, capa="", paginas=None,
     artigo = (metadados_artigo_paginas(paginas, nome=nome)
               if tipo_documento == "artigo" else {})
     cabecalho_periodico = validacao_bibliografica.cabecalho_periodico(paginas)
-    if (cabecalho_periodico and not origem_apresentacao
-            and not _revisao_define_tipo(rev)):
+    if cabecalho_periodico and not _revisao_define_tipo(rev):
         tipo_documento = 'artigo'
         artigo.update(cabecalho_periodico)
     if artigo.get("titulo"):

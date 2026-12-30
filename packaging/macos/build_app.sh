@@ -42,6 +42,7 @@ copiar_limpo() {
     --exclude='_resultado-capas.txt' \
     --exclude='_resultado-ner.txt' \
     --exclude='baixar-voice-fgbmfi.log' \
+    --exclude='REVISTA_CONTEXTO_E_CONTINUIDADE.md' \
     --exclude='vision-ocr' \
     --exclude='vision-barcode' \
     -cf - .) | (cd "$destino" && tar -xf -)

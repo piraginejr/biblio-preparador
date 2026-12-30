@@ -93,6 +93,28 @@ class ViaExpressaTest(unittest.TestCase):
         self.assertFalse(resultado["arquivos_sem_referencia"])
         amostra.assert_not_called()
 
+    def test_folheto_apto_usa_tipo_documento_e_remove_so_motivo_de_rota(self):
+        tipo = "folheto_ou_livreto_igreja"
+        destino = "folhetos_e_livretos"
+        self.item.update(estado="outro_tipo", fila_destino=destino)
+        self.item["evidencias"]["tipo_obra"] = tipo
+        self.ficha.update(tipo_documento=tipo, situacao="outro_tipo",
+                          nmAutor0="Igreja Exemplo",
+                          pendencias=f"Fora da fila de livros ({tipo}); encaminhar para {destino}.")
+        self.gravar_ficha()
+        self.item["ficha"] = self.ref(self.json)
+        resultado, amostra = self.simular()
+        self.assertEqual(1, resultado["totais"]["apto_material"])
+        self.assertEqual("documento", resultado["itens"][0]["tipo_api"])
+        amostra.assert_called_once()
+        self.ficha["pendencias"] = "autoria não comprovada"
+        self.gravar_ficha()
+        self.item["ficha"] = self.ref(self.json)
+        resultado, amostra = self.simular()
+        self.assertEqual("outro_tipo", resultado["itens"][0]["estado"])
+        self.assertIn("pendências além", " ".join(resultado["itens"][0]["motivos"]))
+        amostra.assert_not_called()
+
     def test_hash_diferente_bloqueia(self):
         self.pdf.write_bytes(self.pdf.read_bytes().replace(b"teste", b"troca"))
         resultado, amostra = self.simular()
@@ -187,7 +209,61 @@ class ViaExpressaTest(unittest.TestCase):
         self.assertFalse(resultado["revisao_confirmada"])
         self.assertEqual(resultado["totais"]["cadastros"], 0)
 
-    def teste_envio_setup(self):
+    def test_cadastrado_permanece_confirmado_sem_pdf_na_origem(self):
+        raiz = self.lote.parent / "livros"
+        diario = raiz / "_controle" / "envios-api.json"
+        envio.salvar(diario, {"envios": {self.item["pdf"]["sha256"]: {
+            "estado": "cadastrado", "id_remoto": 321}}})
+        self.pdf.unlink()
+        resultado, amostra = self.simular(raiz)
+        self.assertEqual(1, resultado["totais"]["ja_cadastrado"])
+        self.assertEqual(0, resultado["totais"]["revisar"])
+        self.assertEqual([], resultado["arquivos_sem_referencia"])
+        amostra.assert_not_called()
+
+    def test_correspondencia_tem_retomada_propria(self):
+        raiz, origem, sha = self._configurar_envio()
+        destino = envio.arquivo_envio(raiz, origem, sha)
+        envio.salvar(destino, {"itens": {"NOVO-1": {"estado": "correspondencia", "id": 321}}})
+        self.assertEqual(0, envio.estado(raiz, origem)["pendentes"])
+        self.assertEqual(1, envio.estado(raiz, origem)["correspondencias"])
+        api = unittest.mock.MagicMock()
+        with patch("via_expressa.carregar_motor", return_value=api), patch.object(
+                envio, "cadastrar", return_value={"estado": "cadastrado", "id": 456}) as cadastrar:
+            envio.enviar_lote(raiz, origem, sha, rever=True)
+            self.assertTrue(cadastrar.call_args.kwargs["rever"])
+        self.assertEqual(0, envio.estado(raiz, origem)["correspondencias"])
+        self.assertEqual(1, envio.estado(raiz, origem)["andamento"]["cadastrado"])
+
+    def test_pasta_sem_manifesto_aparece_no_inventario(self):
+        sem_manifesto = self.lote.parent / "Lote_03 (7)"
+        sem_manifesto.mkdir()
+        self.simular()
+        lotes = envio.inventario_lotes(str(self.lote.parent))
+        self.assertIn({"origem": str(sem_manifesto.resolve()), "pronto": False}, lotes)
+        self.assertIn({"origem": str(self.lote.resolve()), "pronto": True}, lotes)
+
+    def test_ia_aprova_apenas_imprenta_conferida_na_edicao(self):
+        item = {**self.item, "motivos": ["cidade_edicao_ausente_no_pdf"]}
+        ficha = {**self.ficha, "lugar": "", "editora": "Editora Exemplo", "data": "2023",
+                 "nmAutor0": "Silva, Ana", "pendencias": "cidade_edicao_ausente_no_pdf"}
+        sha = self.item["pdf"]["sha256"]
+        trecho = "Curitiba: Editora Exemplo, 2023."
+        analise = {"hash_pdf": sha, "sugestoes": [
+            {"campo": "lugar", "valor": "Curitiba", "evidencias": [
+                {"pagina": 1, "trecho": trecho}]}]}
+        paginas = ["CIP\n" + trecho]
+        aprovada = envio.correcao_editorial(item, ficha, paginas, analise, sha)
+        self.assertEqual("Curitiba", aprovada["campos"]["lugar"])
+        for edicao in ("edicao_17", "edicao_18"):
+            for campo in ("bibliografia", "nota_completa", "autor_data"):
+                self.assertIn("Curitiba", aprovada["campos"]["chicago"][edicao][campo])
+        self.assertIsNone(envio.correcao_editorial(item, ficha, [trecho], analise, sha))
+        self.assertIsNone(envio.correcao_editorial(item, ficha, ["CIP\nOutro trecho"], analise, sha))
+        item["motivos"].append("prova_editorial")
+        self.assertIsNone(envio.correcao_editorial(item, ficha, paginas, analise, sha))
+
+    def _configurar_envio(self):
         raiz = self.lote.parent / "livros"
         relatorio, _ = self.simular(raiz)
         self.assertEqual(relatorio["totais"]["aptos"], 1)
@@ -195,7 +271,7 @@ class ViaExpressaTest(unittest.TestCase):
         return raiz, str(self.lote), relatorio["manifesto_sha256"]
 
     def test_envio_bloqueia_revisao_alterada(self):
-        raiz, origem, sha = self.teste_envio_setup()
+        raiz, origem, sha = self._configurar_envio()
         (self.lote / via_expressa.MANIFESTO).write_text("{}", encoding="utf-8")
         with patch("via_expressa.carregar_motor") as motor:
             with self.assertRaisesRegex(ValueError, "manifesto mudou"):
@@ -203,7 +279,7 @@ class ViaExpressaTest(unittest.TestCase):
             motor.assert_not_called()
 
     def test_retoma_sem_repetir_envio_e_preserva_revisao(self):
-        raiz, origem, sha = self.teste_envio_setup()
+        raiz, origem, sha = self._configurar_envio()
         api = Mock()
         sessao = Mock()
         api.criar_sessao_api.return_value = unittest.mock.MagicMock()
@@ -218,7 +294,7 @@ class ViaExpressaTest(unittest.TestCase):
         self.assertEqual({"cadastrado": 1}, estado["enviados"])
 
     def test_diario_oficial_impede_novo_cadastro_apos_validacao(self):
-        raiz, origem, sha = self.teste_envio_setup()
+        raiz, origem, sha = self._configurar_envio()
         digest = self.ficha["hash_pdf_preparado"]
         envio.salvar(raiz / "_controle" / "envios-api.json",
                      {"envios": {digest: {"estado": "cadastrado", "id_remoto": 111}}})

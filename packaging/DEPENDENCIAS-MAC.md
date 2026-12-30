@@ -37,3 +37,19 @@ separada e testada; esta migração não altera o motor nem o launcher.
 
 Seguir [o roteiro de migração](../docs/MIGRACAO-E-CONTINUIDADE.md) antes de
 processar, reenviar ou limpar materiais.
+
+## OCR recuperado do aplicativo aprovado — 30/12/2026
+
+O reconhecimento local compartilhado por capa e PDF reside em
+`99-FERRAMENTAS/biblio_ocr_neural.py`. O módulo tenta `rapidocr` com o modelo
+latino PP-OCRv5 Mobile e ONNX Runtime, com duas threads intra-op e uma
+inter-op; preserva o fallback para `rapidocr_onnxruntime` e, quando nenhum
+reconhecimento neural produz texto, o fluxo existente de Tesseract.
+Apple Vision permanece a primeira tentativa no Mac. Não remover o fallback
+nem trocar a versão de um provedor sem uma regressão comparativa com exemplares.
+
+Para homologação, verificar `rapidocr`, `rapidocr-onnxruntime`, `onnxruntime`,
+`Pillow`, OCRmyPDF e Tesseract no ambiente realmente utilizado pelo launcher
+e por `ocrmypdf`. Não inferir versões ou instalar automaticamente no Python
+do sistema. A sessão de recuperação teve acesso somente ao Python 3.9.6
+sem Pillow/RapidOCR; a execução real dos provedores permanece a homologar.

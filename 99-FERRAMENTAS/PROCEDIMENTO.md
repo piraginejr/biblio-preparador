@@ -235,6 +235,33 @@ do cadastro. **Retomar envio** preserva os resultados anteriores e consulta o
 diário oficial. Uma tentativa que já consta no diário e ainda exige
 conferência não é repetida automaticamente.
 
+Na tela de resultados, os cadastros do diário continuam confirmados quando
+os PDFs saem do lote. **Pendências por livro** mostra o motivo, o próximo passo
+e o destino registrado para os outros tipos. Use **Reavaliar correspondências**
+para enviar apenas os casos que o remetente oficial distingue após consulta.
+Para vincular a mesma edição, confira a ficha no catálogo, informe o ID e
+registre a evidência. O vínculo não cria nem altera o registro remoto.
+
+**Analisar com IA** examina páginas selecionadas de uma pendência
+bibliográfica quando o provedor já está configurado e autorizado. O resultado
+fica junto à revisão do lote. **Analisar pendências com IA** processa em sequência as revisões sem análise registrada. Quando houver evidência suficiente ou outro
+exemplar, publique uma revisão corrigida do manifesto e use **Validar lote**
+para reaplicar as travas. Pastas sem manifesto aparecem como aguardando
+publicação. Quando a única pendência é cidade ou ano ausente, a Via Expressa pode aprovar
+diretamente se a IA indicar a imprenta explícita na CIP do próprio exemplar,
+a citação puder ser reencontrada na página e os validadores do trio aprovarem
+a correção. A aprovação fica vinculada ao SHA-256 da revisão e do PDF. O
+envio continua sujeito à consulta ao catálogo e à confirmação do operador.
+Uma sugestão sem evidência não fecha uma pendência.
+
+Artigos e resenhas com periódico e ano do fascículo, revistas identificadas,
+folhetos, guias e apostilas completos podem entrar como materiais aptos.
+A Via Expressa mantém o tipo de cadastro da API e exige o vínculo de ficha,
+PDF, capa e evidências. Um aviso que apenas encaminha o material para a fila
+correta é substituído ao validar esse destino. Pendências bibliográficas são
+preservadas. Fragmentos, amostras e compilações web sem classificação
+publicável seguem visíveis para encaminhamento.
+
 Para limpar cópias de trabalho, informe a pasta de backup **Catálogo** em
 **Enviar**, gere a prévia e confirme a ação. O motor confere o ID remoto no
 diário e o SHA-256 do PDF dentro da pasta desse ID no backup. Antes de mover
