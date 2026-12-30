@@ -24,6 +24,7 @@ import subprocess, sys, os, glob, shutil, re, json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import identificar
+from biblio_ocr_neural import obter_motor, reconhecer as reconhecer_rapidocr
 
 IDIOMAS  = "spa+por+eng"   # brew install tesseract-lang
 DPI_CAPA = 300             # a 100 dpi o Tesseract devolve lixo; medido
@@ -183,45 +184,14 @@ def _ocr_vision_blocos(img):
     return sorted(saida, key=lambda x: (x["top"], x["left"]))
 
 
-_RAPID_ENGINE = None
-_RAPID_TENTADO = False
-
-
-def _obter_rapid_engine():
-    """Retorna uma instância reutilizável do RapidOCR com lazy loading.
-
-    Se a biblioteca não estiver instalada, retorna None silenciosamente.
-    """
-    global _RAPID_ENGINE, _RAPID_TENTADO
-    if _RAPID_ENGINE is not None or _RAPID_TENTADO:
-        return _RAPID_ENGINE
-    _RAPID_TENTADO = True
-    try:
-        from rapidocr_onnxruntime import RapidOCR
-        _RAPID_ENGINE = RapidOCR()
-    except Exception:
-        _RAPID_ENGINE = None
-    return _RAPID_ENGINE
-
-
 def _ocr_rapidocr_blocos(img):
     """Lê caixas delimitadoras e texto via RapidOCR (ONNX Runtime).
 
     Multiplataforma (Windows/Linux/macOS), muito mais resiliente que o
     Tesseract em fontes decoradas e capas artísticas.
     """
-    engine = _obter_rapid_engine()
-    if engine is None:
-        return []
-    try:
-        resultado, _ = engine(img)
-        if not resultado:
-            return []
-    except Exception:
-        return []
-
     saida = []
-    for item in resultado:
+    for item in reconhecer_rapidocr(img):
         if not item or len(item) < 3:
             continue
         box, texto, score = item[0], str(item[1]).strip(), float(item[2])
@@ -411,7 +381,7 @@ if __name__ == "__main__":
     helper_vision = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vision-ocr")
     tem_motor = (
         (sys.platform == "darwin" and os.path.exists(helper_vision))
-        or _obter_rapid_engine() is not None
+        or obter_motor()[0] is not None
         or shutil.which("tesseract")
     )
     if not tem_motor:

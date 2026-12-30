@@ -66,3 +66,8 @@ dist/
 99-FERRAMENTAS/_resultado-ner.txt
 99-FERRAMENTAS/vision-barcode
 99-FERRAMENTAS/vision-ocr
+
+# Continuidade privada: conversas completas e registros operacionais locais.
+/conversas/
+/backups/
+/docs/REVISTA_CONTEXTO_E_CONTINUIDADE.md

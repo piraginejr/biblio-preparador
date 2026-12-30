@@ -9,7 +9,7 @@
 //     swiftc -O vision-ocr.swift -o vision-ocr
 //
 // O ler-capa.py procura o binario "vision-ocr" ao lado dele e usa
-// automaticamente quando encontra; sem ele, cai no Tesseract.
+// automaticamente quando encontra, antes de RapidOCR e Tesseract.
 
 import Foundation
 import Vision
@@ -52,7 +52,9 @@ pedido.recognitionLanguages = ["pt-BR", "es-ES", "en-US", "fr-FR"]
 do {
     try VNImageRequestHandler(cgImage: cg, options: [:]).perform([pedido])
 } catch {
-    FileHandle.standardError.write("falha no Vision: \(error)\n".data(using: .utf8)!)
+    let detalhe = error as NSError
+    let mensagem = "falha no Vision: \(error) [domínio=\(detalhe.domain), código=\(detalhe.code), revisão=\(pedido.revision)]\n"
+    FileHandle.standardError.write(Data(mensagem.utf8))
     exit(1)
 }
 

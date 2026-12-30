@@ -1,12 +1,14 @@
-"""Motor OCRmyPDF que usa nosso auxiliar Swift do Apple Vision."""
+"""Motor OCRmyPDF com Apple Vision, RapidOCR e Tesseract."""
 
 import json
 import html
+import logging
 import os
 import pathlib
 import platform
 import re
 import subprocess
+import sys
 
 import ocrmypdf
 from ocrmypdf import OcrEngine, hookimpl
@@ -15,6 +17,13 @@ from PIL import Image
 
 
 HELPER = pathlib.Path(__file__).with_name("vision-ocr")
+LOGGER = logging.getLogger(__name__)
+# OCRmyPDF carrega plugins pelo caminho, sem adicionar sua pasta aos imports.
+sys.path.insert(0, str(HELPER.resolve().parent))
+try:
+    from biblio_ocr_neural import reconhecer as reconhecer_rapidocr
+finally:
+    sys.path.pop(0)
 
 
 def registrar_progresso(imagem):
@@ -60,7 +69,7 @@ def reconhecer(imagem):
 
 
 def reconhecer_tesseract(imagem, output_hocr, output_text, idiomas="por+eng+spa"):
-    """Fallback por pagina quando o Vision nao consegue abrir a imagem."""
+    """Último recurso por página, quando os motores neurais não retornam texto."""
     hocr = subprocess.run(
         ["tesseract", str(imagem), "stdout", "-l", idiomas, "hocr"],
         capture_output=True, text=True, timeout=300, check=True)
@@ -72,6 +81,21 @@ def reconhecer_tesseract(imagem, output_hocr, output_text, idiomas="por+eng+spa"
     texto = "\n".join(" ".join(linha.split()) for linha in texto.splitlines()
                        if linha.strip())
     pathlib.Path(output_text).write_text(texto, encoding="utf-8")
+
+
+def caixas_rapidocr(imagem):
+    caixas = []
+    for poligono, texto, confianca in reconhecer_rapidocr(imagem):
+        texto = str(texto).strip()
+        if not texto or confianca < 0.4:
+            continue
+        xs, ys = zip(*poligono)
+        caixas.append({
+            "texto": texto, "esquerda": int(min(xs)), "topo": int(min(ys)),
+            "direita": int(max(xs)), "base": int(max(ys)),
+            "confianca": int(float(confianca) * 100),
+        })
+    return sorted(caixas, key=lambda caixa: (caixa["topo"], caixa["esquerda"]))
 
 
 def criar_hocr(caixas, largura, altura, dpi):
@@ -125,7 +149,7 @@ class VisionEngine(OcrEngine):
 
     @staticmethod
     def creator_tag(options):
-        return f"Biblioteca Apple Vision OCR 1.0 (macOS {platform.mac_ver()[0]})"
+        return f"Biblio OCR (Apple Vision / RapidOCR / Tesseract; macOS {platform.mac_ver()[0]})"
 
     @staticmethod
     def languages(options):
@@ -133,10 +157,8 @@ class VisionEngine(OcrEngine):
 
     @staticmethod
     def get_orientation(input_file, options):
-        # O Apple Vision faz o reconhecimento final, mas o OCRmyPDF precisa
-        # de um angulo antes de renderizar a pagina. O OSD do Tesseract e
-        # usado somente como sensor de orientacao; nenhum texto reconhecido
-        # por ele entra no PDF.
+        # O OCRmyPDF precisa de um ângulo antes do reconhecimento. Neste
+        # passo o Tesseract só informa a orientação da página.
         try:
             resultado = subprocess.run(
                 ["tesseract", str(input_file), "stdout", "-l", "osd",
@@ -167,9 +189,18 @@ class VisionEngine(OcrEngine):
     def generate_hocr(input_file, output_hocr, output_text, options):
         try:
             caixas, largura, altura, dpi = reconhecer(input_file)
-        except RuntimeError as exc:
-            if "nilError" not in str(exc):
-                raise
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            LOGGER.info("Apple Vision indisponível nesta página: %s", exc)
+            caixas = []
+        if not caixas:
+            caixas = caixas_rapidocr(input_file)
+            if caixas:
+                LOGGER.info("Reconhecimento da página: RapidOCR (ONNX)")
+                with Image.open(input_file) as imagem:
+                    largura, altura = imagem.size
+                    dpi = imagem.info.get("dpi", (300, 300))
+        if not caixas:
+            LOGGER.info("Motores neurais sem texto; reconhecimento da página: Tesseract")
             reconhecer_tesseract(input_file, output_hocr, output_text)
             registrar_progresso(input_file)
             return
