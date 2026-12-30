@@ -166,7 +166,7 @@ HTML = r"""<!doctype html>
         <div class="panel">
           <h2>Preparar lote</h2>
           <details><summary>IA — leitura assistida dos pendentes</summary>
-            <p>Páginas selecionadas (capa, rosto e créditos) serão enviadas ao Claude Sonnet pelo Antigravity.
+            <p>Páginas selecionadas (capa, rosto e créditos) serão enviadas ao Claude Opus 5.5 pelo Antigravity.
             Usa os limites da conta conectada; não envia o livro completo nem substitui sua revisão.</p>
             <p id="claudeEstado">consultando configuração…</p>
             <div class="actions"><button class="secondary" onclick="configurarClaude(true)">ativar Claude</button>

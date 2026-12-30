@@ -18,7 +18,7 @@ import consultar_apple as provas
 
 VERSAO = 2
 POLITICA_FONTE_PRIMARIA = 2
-MODELO = 'claude-sonnet-5-5-medium'
+MODELO = 'claude-opus-5-5-medium'
 MODELO_GEMINI = 'gemini-3.8-flash-medium'
 LIMITE_SEGUNDOS = 120
 LIMITE_GEMINI = 300
