@@ -61,6 +61,29 @@ planejada ou programada. Registrar o resultado efetivo e o ponto de retomada.
   foi executado antes da conferência do recibo. A cópia Dropbox local não é
   confirmação da nuvem. A rotina não envia commits automaticamente sem revisão.
 
+### Homologação da rotina automática — 30/12/2026, 16h08
+
+- Após o responsável autorizar o executável Python real, a primeira tentativa
+  pelo launcher genérico continuou a falhar. O responsável preservou a cópia
+  anterior e alterou apenas `ProgramArguments[0]` para o Python 3.9.6 real.
+- A execução em segundo plano após recarregar o LaunchAgent terminou com
+  código 0, gerou recibo novo às 16:08:07 e verificou os hashes do ZIP em ambos
+  os destinos. O intervalo de 300 segundos continua configurado. O arquivo
+  local, a cópia Dropbox e o SSD Kingston têm SHA-256 idêntico. O backup na
+  nuvem Dropbox já havia sido confirmado pelo serviço.
+- Ajuste preventivo do ativador: resolver `sys.executable` ao binário real,
+  utilizá-lo no plist e na conferência inicial, comparar conteúdo semântico do
+  plist, preservar configurações divergentes. Documentado em `scripts/README.md`.
+- Escopo: somente ativador e documentação; não houve modificação do motor,
+  ambiente de bibliotecas, app 0.2.3 ou dados operacionais. Testar as alterações
+  do ativador sem modificar o LaunchAgent já homologado e preservar a versão
+  anterior. A homologação bibliográfica da Via Expressa continua pendente.
+- Regressão concluída: nove testes de backup/ativador aprovados, incluindo
+  geração com o executável real, plist equivalente preservado sem regravação
+  e rejeição de configuração divergente. Sintaxe shell válida; o gerador
+  aceitou cópia temporária do plist instalado sem alterar um byte. Verificador
+  do motor retornou iguais e manifestos válidos para pacote e instalação.
+
 ## Modelo para a próxima sessão significativa
 
 - Data e objetivo:

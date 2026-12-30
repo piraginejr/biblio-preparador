@@ -4,18 +4,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LABEL="br.org.pibcuritiba.revista.backup"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+# O macOS pode atribuir a autorização de disco ao executável real, não ao
+# launcher /usr/bin/python3. Usar exatamente o Python resolvido pelo launcher.
+PYTHON_EXE="$(/usr/bin/python3 -B -c 'import pathlib,sys; print(pathlib.Path(sys.executable).resolve(strict=True))')"
 mkdir -p "$ROOT/backups/recibos" "$HOME/Library/LaunchAgents"
 
 echo "Ativando conferência automática dos backups de entrega a cada cinco minutos."
 echo "Projeto: $ROOT"
+echo "Python: $PYTHON_EXE"
 echo "Destinos: Dropbox e Kingston. Nenhum backup diferente será sobrescrito."
 
-/usr/bin/python3 -B - "$ROOT" "$PLIST" "$LABEL" <<'PY'
+"$PYTHON_EXE" -B - "$ROOT" "$PLIST" "$LABEL" "$PYTHON_EXE" <<'PY'
 import pathlib, plistlib, sys
 root, path, label = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 config = {
     'Label': label,
-    'ProgramArguments': ['/usr/bin/python3', '-B', str(root/'scripts/revista_backup.py'), 'sincronizar'],
+    'ProgramArguments': [sys.argv[4], '-B', str(root/'scripts/revista_backup.py'), 'sincronizar'],
     'RunAtLoad': True,
     'StartInterval': 300,
     'StandardOutPath': str(root/'backups/recibos/automacao.log'),
@@ -24,7 +28,7 @@ config = {
 }
 data = plistlib.dumps(config)
 if path.exists():
-    if path.read_bytes() != data:
+    if plistlib.loads(path.read_bytes()) != config:
         raise SystemExit('Configuração anterior diferente ou projeto movido. Não foi sobrescrita; conferir manualmente.')
 else:
     with path.open('xb') as f:
@@ -38,7 +42,7 @@ if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
 fi
 launchctl print "$DOMAIN/$LABEL" >/dev/null
 echo "Agente de backup registrado. Primeira tentativa imediatamente:"
-if /usr/bin/python3 -B "$ROOT/scripts/revista_backup.py" sincronizar; then
+if "$PYTHON_EXE" -B "$ROOT/scripts/revista_backup.py" sincronizar; then
     echo "Cópias locais conferidas. Veja os recibos para detalhes."
 else
     echo "Há cópias pendentes (permissão, volume, conflito ou pasta). A rotina tentará novamente."

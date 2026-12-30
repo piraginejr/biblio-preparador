@@ -86,3 +86,10 @@ as cópias para o Dropbox e Kingston a cada cinco minutos após ativação únic
 pelo responsável. O GitHub, a etapa de testes e a confirmação remota de cada
 destino continuam obrigatórios; a automação de cópia não substitui portanto
 o aceite bibliográfico ou as travas de revisão. Consultar `scripts/README.md`.
+
+**Homologação em segundo plano, 30/12/2026:** o responsável autorizou o Python
+real e ajustou o LaunchAgent para chamá-lo diretamente. Às 16h08 a execução
+em segundo plano terminou com código 0 e registrou os SHA-256 verificados nos
+dois destinos. O ativador passa a resolver o executável real e aceitar plist
+semanticamente igual; não substituir autorização ou configuração divergente.
+Não se alterou motor, bibliotecas, acervo nem versão do aplicativo.

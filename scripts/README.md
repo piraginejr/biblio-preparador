@@ -12,6 +12,25 @@
 3. Para conferir imediatamente, abrir `scripts/SINCRONIZAR_AGORA.command`.
    Consultar `backups/recibos/*.json` e os logs da automação.
 
+### Identidade do Python e autorização do macOS
+
+Em 30/12/2026, o acionamento em segundo plano pelo launcher `/usr/bin/python3`
+falhou ao acessar Documentos, mesmo após o responsável ter autorizado o
+interpretador no macOS. Apontar `ProgramArguments[0]` diretamente para o
+executável real de Python 3.9.6 e recarregar o LaunchAgent resolveu: código de
+saída 0 e novo recibo com os dois destinos conferidos. O ativador resolve
+`sys.executable` até o caminho real antes de gerar o plist e usa esse mesmo
+executável na conferência inicial. Não troca o ambiente Python do motor,
+não instala bibliotecas e não altera a autorização do sistema.
+
+Se o Python mudar após atualização do macOS ou das ferramentas de desenvolvimento,
+conferir a autorização do novo executável e repetir o teste em segundo plano.
+Uma configuração já existente e diferente não será substituída pelo ativador;
+preservar cópia da anterior, reconciliar somente após conferir a divergência
+e recarregar o serviço. Plists semanticamente idênticos são aceitos mesmo que
+tenham formatação diferente. O sucesso exige recibo com data nova e código de
+saída 0 do próprio LaunchAgent, não apenas uma execução manual no Terminal.
+
 A instalação deve ser realizada pelo responsável ou em um ambiente com
 permissão explícita. O sistema de execução isolado pode não conseguir escrever
 em `/Volumes` ou no Dropbox mesmo que o usuário tenha acesso no Finder.

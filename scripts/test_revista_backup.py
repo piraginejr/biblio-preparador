@@ -1,4 +1,7 @@
 """Testes da entrega sem tocar no Dropbox ou Kingston reais."""
+import plistlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -68,6 +71,48 @@ class BackupTest(unittest.TestCase):
             with patch("os.path.ismount", return_value=True):
                 self.assertTrue(b.sincronizar(p, d, k, k))
                 self.assertEqual(b.digest(a), b.digest(k / a.name))
+
+
+class AtivadorTest(unittest.TestCase):
+    """Exercita só a geração do plist; nunca registra um LaunchAgent de teste."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.plist = self.root / "backup.plist"
+        self.python = str(Path(sys.executable).resolve(strict=True))
+        shell = Path(__file__).with_name("ATIVAR_BACKUP_AUTOMATICO.command").read_text()
+        self.generator = shell.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+
+    def gerar(self):
+        return subprocess.run(
+            [self.python, "-B", "-", str(self.root), str(self.plist),
+             "teste.revista.backup", self.python],
+            input=self.generator, text=True, capture_output=True,
+        )
+
+    def test_configura_executavel_real(self):
+        self.assertEqual(self.gerar().returncode, 0)
+        config = plistlib.loads(self.plist.read_bytes())
+        self.assertEqual(config["ProgramArguments"][0], self.python)
+        self.assertEqual(config["StartInterval"], 300)
+
+    def test_aceita_plist_semanticamente_igual_sem_regravar(self):
+        self.assertEqual(self.gerar().returncode, 0)
+        binary = plistlib.dumps(plistlib.loads(self.plist.read_bytes()), fmt=plistlib.FMT_BINARY)
+        self.plist.write_bytes(binary)
+        self.assertEqual(self.gerar().returncode, 0)
+        self.assertEqual(self.plist.read_bytes(), binary)
+
+    def test_preserva_plist_divergente(self):
+        self.assertEqual(self.gerar().returncode, 0)
+        config = plistlib.loads(self.plist.read_bytes())
+        config["ProgramArguments"][0] = "/outro/python"
+        previous = plistlib.dumps(config)
+        self.plist.write_bytes(previous)
+        self.assertNotEqual(self.gerar().returncode, 0)
+        self.assertEqual(self.plist.read_bytes(), previous)
 
 
 if __name__ == "__main__":
