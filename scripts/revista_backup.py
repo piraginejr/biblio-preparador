@@ -84,8 +84,9 @@ def sincronizar_arquivo(archive, destino, volume=None):
         return {"estado": "pendente", "motivo": "pasta de destino ausente"}
     try:
         sha = ler_marca(archive)
-        resultado = copiar_verificado(archive, destino / archive.name, sha)
-        copiar_verificado(marca(archive), destino / marca(archive).name, digest(marca(archive)))
+        privado = archive.name.startswith("backup-ambiente-")
+        resultado = copiar_verificado(archive, destino / archive.name, sha, privado=privado)
+        copiar_verificado(marca(archive), destino / marca(archive).name, digest(marca(archive)), privado=privado)
         return {"estado": "verificado", "sha256": sha, "resultado": resultado}
     except (OSError, ValueError) as exc:
         return {"estado": "pendente", "motivo": str(exc)}
@@ -198,12 +199,24 @@ def registrar_continuidade(backups, contexto, dropbox=None, kingston=None, volum
 
 
 def sincronizar(backups=BACKUPS, dropbox=DROPBOX, kingston=KINGSTON, volume=KINGSTON_VOLUME, contexto=None):
-    """Retentativa idempotente; só considera ZIPs com marca pronta."""
+    """Retentativa idempotente; inclui cópias privadas do ambiente gerenciado."""
     backups.mkdir(parents=True, exist_ok=True)
     recibos = backups / "recibos"
     recibos.mkdir(exist_ok=True)
     tudo = True
-    for archive in sorted(backups.glob("backup-motor-*.zip")):
+    if (backups / "ambiente/runtime").is_dir():
+        try:
+            import ambiente_biblio
+            camadas = ambiente_biblio.snapshot(backups)
+            gravar_recibo(recibos, "ambiente-inventario.json",
+                          {"estado": "capturado", "arquivos": [p.name for p in camadas]})
+        except (OSError, ValueError) as exc:
+            tudo = False
+            gravar_recibo(recibos, "ambiente-inventario.json",
+                          {"estado": "pendente", "motivo": str(exc)})
+    archives = list(backups.glob("backup-motor-*.zip"))
+    archives.extend(backups.glob("backup-ambiente-*.tar.gz"))
+    for archive in sorted(archives):
         if not marca(archive).is_file():
             continue
         r = {
