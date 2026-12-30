@@ -104,6 +104,9 @@ def estado(raiz, origem):
         if r.get("estado") in ("vinculado", "ja_cadastrado"):
             contagem["cadastrado"] += 1
             continue
+        analise = sugestoes.get(tombo, {})
+        if situacao == "revisar" and analise.get("aprovacao"):
+            situacao = "apto"
         if r.get("estado") in ("correspondencia", "revisar"):
             situacao = r["estado"]
         contagem[situacao] += 1
@@ -121,6 +124,9 @@ def estado(raiz, origem):
         "totais": relatorio["totais"], "relatorio": True,
         "motivo_bloqueio": bloqueio(relatorio), "pendentes": contagem["apto"],
         "correspondencias": contagem["correspondencia"], "andamento": dict(contagem),
+        "materiais_pendentes": contagem["apto_material"],
+        "aprovados_ia": sum(bool(v.get("aprovacao")) for v in sugestoes.values()),
+        "relatorio_ia": bool(sugestoes),
         "pendencias": detalhes, "enviados": dict(Counter(r["estado"] for r in itens_envio.values())),
         "ultimo_erro": envio.get("ultimo_erro"),
     }
@@ -128,7 +134,7 @@ def estado(raiz, origem):
 
 def aprovados(relatorio):
     return {r["tombo_id"]: r["sha256_pdf"] for r in relatorio["itens"]
-            if r["estado"] == "apto"}
+            if r["estado"] in ("apto", "apto_material")}
 
 
 def bloqueio(relatorio):
@@ -152,12 +158,12 @@ def validar_lote(raiz, origem):
     print(json.dumps(relatorio["totais"], ensure_ascii=False), flush=True)
 
 
-def cadastrar(item, origem, bruto, raiz, api, preparo, sessao, chave, *, rever=False):
+def cadastrar(item, origem, bruto, raiz, api, preparo, sessao, chave, *, rever=False, correcao=None):
     arquivos, hashes = via.referencias(origem, item, False)
     with origem.materializar(arquivos) as pasta:
         try:
             ficha, _ = via.validar_trio(pasta, item, arquivos, hashes, False, api, preparo,
-                                        via.revisoes_da_biblioteca(raiz))
+                                        via.revisoes_da_biblioteca(raiz), correcao=correcao)
         except (ValueError, OSError) as exc:
             return {"estado": "revisar", "motivo": str(exc)}
         criterios = [{"titulo": ficha["titulo"]}]
@@ -185,7 +191,8 @@ def cadastrar(item, origem, bruto, raiz, api, preparo, sessao, chave, *, rever=F
         with tempfile.TemporaryDirectory(prefix=".via-expressa-", dir=raiz) as temp:
             caminho = Path(temp) / "ficha.json"
             caminho.write_text(json.dumps(ficha, ensure_ascii=False), encoding="utf-8")
-            r = api.enviar(caminho, realmente=True, chave=chave, sessao=sessao)
+            tipo_api, _ = via.classificar_material(item)
+            r = api.enviar(caminho, realmente=True, chave=chave, sessao=sessao, tipo_api=tipo_api)
         if r.get("estado") == "cadastrado" and r.get("id_remoto"):
             return {"estado": "cadastrado", "id": r["id_remoto"],
                     "datacriacao": r.get("datacriacao"), "http": r.get("http_status")}
@@ -206,8 +213,13 @@ def enviar_lote(raiz, origem, sha, *, rever=False):
     if hashlib.sha256(bruto).hexdigest() != sha:
         raise ValueError("O manifesto mudou. Valide o lote novamente.")
     aptos = aprovados(relatorio)
-    candidatos = [i for i in json.loads(bruto)["itens"] if i["estado"] == "apto"
-                  and aptos.get(i["tombo_id"]) == i["pdf"]["sha256"]]
+    sugestoes = ler(controle_lote(raiz, origem) / ("ia-" + sha + ".json"), {})
+    correcoes = {tombo: analise["aprovacao"] for tombo, analise in sugestoes.items()
+                 if analise.get("aprovacao")}
+    candidatos = [i for i in json.loads(bruto)["itens"]
+                  if (i["estado"] in ("apto", "outro_tipo") and aptos.get(i["tombo_id"]) == i["pdf"]["sha256"])
+                  or (i["estado"] == "revisar" and
+                      correcoes.get(i["tombo_id"], {}).get("pdf_sha256") == i["pdf"]["sha256"])]
     destino = arquivo_envio(raiz, origem, sha)
     execucao = ler(destino, {"manifesto_sha256": sha, "itens": {}})
     feitos = execucao["itens"]
@@ -237,8 +249,10 @@ def enviar_lote(raiz, origem, sha, *, rever=False):
                     r = {"estado": "revisar", "motivo": "Conferir tentativa no diário oficial",
                          "estado_diario": anterior.get("estado")}
                 else:
-                    r = cadastrar(item, lote, bruto, raiz, api, preparo, sessao, chave,
-                                  **({"rever": True} if rever else {}))
+                    opcoes = {"rever": True} if rever else {}
+                    if tombo in correcoes:
+                        opcoes["correcao"] = correcoes[tombo]
+                    r = cadastrar(item, lote, bruto, raiz, api, preparo, sessao, chave, **opcoes)
             except Exception as exc:
                 execucao["ultimo_erro"] = {"tombo": tombo, "motivo": str(exc)}
                 salvar(destino, execucao)
@@ -300,6 +314,76 @@ def vincular(raiz, origem, sha, tombo, id_remoto, motivo):
     print(f"{tombo} vinculado ao ID {id_remoto}.", flush=True)
 
 
+def correcao_editorial(item, ficha, paginas, analise, pdf_sha256):
+    """Aprova lacunas explícitas de cidade/ano com imprenta comprovada no PDF."""
+    permitidos = {"cidade_edicao_ausente_no_pdf", "ano_edicao_traduzida_ausente_no_pdf"}
+    motivos = set(item.get("motivos", []))
+    if not motivos or not motivos <= permitidos or ficha.get("conflitos"):
+        return None
+    if ficha.get("revisao_manual_aprovada") or ficha.get("id_remoto"):
+        return None
+    if analise.get("hash_pdf") != pdf_sha256:
+        return None
+    pendencias = ficha.get("pendencias") or ""
+    if not isinstance(pendencias, str) or any(
+        p.strip() not in motivos for p in pendencias.split("|") if p.strip()
+    ):
+        return None
+    propostas = {s["campo"]: s for s in analise.get("sugestoes", [])}
+    cidade = via.texto(propostas.get("lugar", {}).get("valor"))
+    ano = str(ficha.get("data") or "").strip()
+    ano_proposto = via.texto(propostas.get("data", {}).get("valor"))
+    if "ano_edicao_traduzida_ausente_no_pdf" in motivos:
+        ano = ano_proposto
+    if not re.fullmatch(r"(1[5-9]|20)[0-9]{2}", ano):
+        return None
+    editora = via.texto(ficha.get("editora"))
+    autor = via.texto(ficha.get("nmAutor0"))
+    titulo = via.texto(ficha.get("titulo"))
+    if not all((cidade, editora, autor, titulo)) or len(cidade) > 110:
+        return None
+    anterior = via.texto(ficha.get("lugar"))
+    if anterior and via.bibliografia.normalizar(anterior) != via.bibliografia.normalizar(cidade):
+        return None
+    if ano_proposto and ano_proposto != ano:
+        return None
+    norm = via.bibliografia.normalizar
+    imprint = norm(f"{cidade} {editora} {ano}")
+    for e in propostas.get("lugar", {}).get("evidencias", []):
+        n = e.get("pagina")
+        citacao = via.texto(e.get("trecho"))
+        if (type(n) is int and 1 <= n <= min(12, len(paginas))
+                and norm(citacao) in norm(paginas[n - 1])
+                and f" {imprint} " in f" {norm(citacao)} "
+                and re.search(r"\bcip\b|cataloga[cç][aã]o na publica[cç][aã]o|cataloging.in.publication",
+                              paginas[n - 1], re.I)):
+            break
+    else:
+        return None
+    if analise.get("fonte_primaria", {}).get("alerta_data"):
+        return None
+    # Reutiliza os campos confirmados da edição e refaz somente as referências afetadas.
+    titulo_completo = titulo + (": " + ficha["subTitulo"] if ficha.get("subTitulo") else "")
+    edicao = via.texto(ficha.get("edicao"))
+    tradutor = via.texto(ficha.get("tradutor"))
+    detalhe = " ".join(p for p in (f"Trad. {tradutor}." if tradutor else "", edicao) if p)
+    detalhe = " " + detalhe + " " if detalhe else " "
+    ref = {
+        "bibliografia": f"{autor}. *{titulo_completo}*.{detalhe}{cidade}: {editora}, {ano}.",
+        "nota_completa": f"{autor}, *{titulo_completo}*,{detalhe}({cidade}: {editora}, {ano}).",
+        "nota_curta": f"{autor.split(',')[0]}, *{titulo}*.",
+        "autor_data": f"{autor}. {ano}. *{titulo_completo}*.{detalhe}{cidade}: {editora}.",
+    }
+    campos = {"lugar": cidade, "data": ano, "situacao": "pronto para cadastro",
+              "situacao_metadados": "pronto para cadastro", "pendencias": "",
+              "estado_via_expressa": "apto",
+              "chicago": {**ref, "edicao_17": dict(ref), "edicao_18": dict(ref)}}
+    prova = {"lugar": cidade, "editora": editora, "data": ano, "confirmada": True,
+             "pagina_evidencia": n, "trecho_evidencia": citacao,
+             "fonte_decisao": "CIP da edição conferida pelo motor no PDF"}
+    return {"pdf_sha256": pdf_sha256, "campos": campos, "prova_edicao": prova}
+
+
 def analisar_pendencia(raiz, origem, sha, tombo):
     import consultar_claude
 
@@ -317,7 +401,21 @@ def analisar_pendencia(raiz, origem, sha, tombo):
             raise ValueError("O PDF é diferente do manifesto.")
         # A IA pode sugerir evidências. A promoção depende de nova revisão do lote.
         paginas = prep.paginas_pdftotext(str(pdf), ate=40)
-        analise = consultar_claude.analisar(pdf, paginas, contexto={"titulo": item.get("titulo")})
+        ficha_path = via.resolver(local, str(arquivos["ficha"]), *via.ANEXOS["ficha"][1:])
+        if api.sha256(ficha_path) != hashes["ficha"]:
+            raise ValueError("A ficha é diferente do manifesto.")
+        ficha = ler(ficha_path)
+        analise = consultar_claude.analisar(pdf, paginas, contexto=ficha)
+        correcao = correcao_editorial(item, ficha, paginas, analise, hashes["pdf"])
+        if correcao:
+            try:
+                via.validar_trio(local, item, arquivos, hashes, False, api, prep,
+                                 via.revisoes_da_biblioteca(raiz), correcao=correcao)
+            except (ValueError, OSError) as exc:
+                analise["motivo_aprovacao"] = str(exc)
+            else:
+                analise["aprovacao"] = correcao
+                analise["estado"] = "apto após conferência da evidência"
     caminho = pasta / ("ia-" + sha + ".json")
     sugestoes = ler(caminho, {})
     sugestoes[tombo] = analise
@@ -325,9 +423,26 @@ def analisar_pendencia(raiz, origem, sha, tombo):
     print(f"{tombo}: {analise.get('estado', 'analisado')} · {analise.get('motivo', '')}", flush=True)
 
 
+def analisar_pendencias(raiz, origem, sha):
+    import consultar_claude
+
+    if not consultar_claude.status()["ativo"]:
+        raise ValueError("Ative a IA no Biblio e autorize a análise das páginas selecionadas.")
+    atual = estado(raiz, origem)
+    if atual.get("sha") != via.digest(sha):
+        raise ValueError("Valide a revisão atual do lote.")
+    tombos = [i["tombo"] for i in atual["pendencias"]
+              if i["estado"] == "revisar" and i["tombo"] and not i.get("ia")]
+    for tombo in tombos:
+        try:
+            analisar_pendencia(raiz, origem, sha, tombo)
+        except (ValueError, OSError) as exc:
+            print(f"{tombo} continua em revisão · {exc}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("acao", choices=("validar", "enviar", "rever", "vincular", "ia"))
+    parser.add_argument("acao", choices=("validar", "enviar", "rever", "vincular", "ia", "ia_lote"))
     parser.add_argument("--raiz", type=Path, required=True)
     parser.add_argument("--origem", required=True)
     parser.add_argument("--sha")
@@ -345,6 +460,8 @@ def main():
                 vincular(args.raiz, origem, args.sha, args.tombo, args.id_remoto, args.motivo)
             elif args.acao == "ia":
                 analisar_pendencia(args.raiz, origem, args.sha, args.tombo)
+            elif args.acao == "ia_lote":
+                analisar_pendencias(args.raiz, origem, args.sha)
             else:
                 enviar_lote(args.raiz, origem, args.sha, rever=args.acao == "rever")
     except Exception as exc:

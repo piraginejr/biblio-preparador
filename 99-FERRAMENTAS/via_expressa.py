@@ -27,6 +27,23 @@ ANEXOS = {
 }
 
 
+TIPOS_VIA_EXPRESSA = {
+    "artigo_de_periodico": ("artigo de revista", "artigo"),
+    "resenha": ("artigo de revista", "artigo"),
+    "folheto_ou_livreto_igreja": ("documento", "opúsculo"),
+    "guia_de_curso": ("documento", "documento"),
+    "apostila_ou_estudo": ("documento", "apostila"),
+    "revista": ("revista", "revista"),
+}
+
+
+def classificar_material(item):
+    if item.get("estado") != "outro_tipo":
+        return "livro", "livro"
+    evidencias = item.get("evidencias") or {}
+    return TIPOS_VIA_EXPRESSA.get(evidencias.get("tipo_obra"), ("", ""))
+
+
 def carregar_motor(nome, arquivo):
     spec = importlib.util.spec_from_file_location(nome, Path(__file__).with_name(arquivo))
     modulo = importlib.util.module_from_spec(spec)
@@ -197,7 +214,7 @@ def referencias(origem, item, legado, *, conferir=True):
     return arquivos, hashes
 
 
-def conferir_ficha(lote, item, arquivos, hashes, legado):
+def conferir_ficha(lote, item, arquivos, hashes, legado, *, correcao=None):
     bruto = arquivos["ficha"].read_bytes()
     if not legado and hashlib.sha256(bruto).hexdigest() != hashes["ficha"]:
         raise ValueError("SHA-256 da ficha diverge do manifesto")
@@ -210,6 +227,38 @@ def conferir_ficha(lote, item, arquivos, hashes, legado):
         _, pasta, extensoes = ANEXOS[papel]
         if resolver(lote, ficha.get(campo), pasta, extensoes) != arquivos[papel]:
             raise ValueError(f"referência da ficha diverge: {papel}")
+    if correcao:
+        ficha.update(correcao["campos"])
+        item = {**item, "evidencias": {
+            **item["evidencias"], "edicao_cidade": correcao["prova_edicao"]}}
+    tipo_api, tipo_local = classificar_material(item)
+    if item.get("estado") == "outro_tipo":
+        evidencias = objeto(item.get("evidencias"), "evidências")
+        ocr = objeto(evidencias.get("ocr_legibilidade"), "legibilidade")
+        idioma = objeto(evidencias.get("idioma"), "idioma")
+        tipo_origem = evidencias.get("tipo_obra")
+        destino = texto(item.get("fila_destino"))
+        if (not tipo_api or not destino or ocr.get("legivel") is not True
+                or idioma.get("atual") != ficha.get("idioma")
+                or ficha.get("tipo_documento") not in (tipo_origem, tipo_local)):
+            raise ValueError("Classificação ou evidências do material precisam de revisão.")
+        if ficha.get("conflitos"):
+            raise ValueError("A ficha de material ainda contém conflitos.")
+        motivo_de_rota = f"Fora da fila de livros ({tipo_origem}); encaminhar para {destino}."
+        if ficha.get("pendencias") == motivo_de_rota:
+            ficha["pendencias"] = ""
+        if ficha.get("pendencias"):
+            raise ValueError("A ficha de material ainda contém pendências além do encaminhamento.")
+        if not texto(ficha.get("titulo")) or not texto(ficha.get("nmAutor0")):
+            raise ValueError("Confirme título e autoria ou entidade responsável do material.")
+        if tipo_api in ("artigo de revista", "revista"):
+            periodico = texto(ficha.get("periodico") or ficha.get("revista"))
+            if not periodico or not texto(str(ficha.get("data") or "")):
+                raise ValueError("Informe o periódico e o ano do fascículo no manifesto de revisão.")
+            ficha["series"] = periodico
+        ficha.update(tipo_documento=tipo_local, situacao="pronto para cadastro específico")
+        ficha.pop("revisao_manual_aprovada", None)
+        return ficha
     cidade = texto(ficha.get("lugar"))
     chicago = objeto(ficha.get("chicago"), "Chicago")
     blocos = [chicago] if legado else [
@@ -270,12 +319,12 @@ def revisoes_da_biblioteca(raiz):
                   "livros revisados")
 
 
-def validar_trio(lote_local, item, arquivos, hashes, legado, api, preparo, revisoes):
+def validar_trio(lote_local, item, arquivos, hashes, legado, api, preparo, revisoes, *, correcao=None):
     from PIL import Image
 
     locais = {papel: resolver(lote_local, str(rel), *ANEXOS[papel][1:])
               for papel, rel in arquivos.items()}
-    ficha = conferir_ficha(lote_local, item, locais, hashes, legado)
+    ficha = conferir_ficha(lote_local, item, locais, hashes, legado, correcao=correcao)
     for chave in {hashes["pdf"], texto(ficha.get("hash_sha256"))}:
         revisao = revisoes.get(chave)
         if revisao and (revisao.get("aprovado") is not True or any(
@@ -293,7 +342,8 @@ def validar_trio(lote_local, item, arquivos, hashes, legado, api, preparo, revis
         if imagem.format != "JPEG":
             raise ValueError("capa não é JPEG")
         imagem.load()
-    erros = api.validar(ficha, pdf, capa)
+    tipo_api, _ = classificar_material(item)
+    erros = api.validar(ficha, pdf, capa, tipo_api=tipo_api)
     if erros:
         raise ValueError(" | ".join(erros))
     amostra = amostrar_pdf(pdf, ficha, preparo)
@@ -352,6 +402,7 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
                 registro.update(estado="ja_cadastrado", id_remoto=anterior["id_remoto"])
                 continue
             referencias(origem, item, legado)
+            tipo_api, _ = classificar_material(item)
             if estado != "apto":
                 registro["estado"] = estado
                 motivos = item.get("motivos", [])
@@ -361,7 +412,9 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
                 for campo in ("fila_destino", "conteudo_real_identificado", "proximo_passo", "evidencia_faltante"):
                     if texto(item.get(campo)):
                         registro[campo] = texto(item[campo])
-                continue
+                if estado != "outro_tipo" or not tipo_api or legado:
+                    continue
+                registro["tipo_api"] = tipo_api
             candidatos.append((item, arquivos, hashes, registro))
         except (OSError, ValueError, UnicodeError) as exc:
             registro["motivos"].append(str(exc))
@@ -377,7 +430,8 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
             with origem.materializar(arquivos) as lote_local:
                 _, registro["amostra_pdf"] = validar_trio(
                     lote_local, item, arquivos, hashes, legado, api, preparo, revisoes)
-                registro["estado"] = "apto"
+                registro["estado"] = "apto" if legado or item["estado"] == "apto" else "apto_material"
+                registro["motivos"] = []
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError,
                 Image.DecompressionBombError) as exc:
             registro["motivos"].append(str(exc))
@@ -394,7 +448,7 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
     contagem = Counter(r["estado"] for r in resultados)
     totais = {"itens": len(resultados), "aptos": contagem["apto"],
               "revisar": contagem["revisar"], "cadastros": 0}
-    for estado in ("outro_tipo", "ja_cadastrado"):
+    for estado in ("outro_tipo", "apto_material", "ja_cadastrado"):
         if contagem[estado]:
             totais[estado] = contagem[estado]
     return {

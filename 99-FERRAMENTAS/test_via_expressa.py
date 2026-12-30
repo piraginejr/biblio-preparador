@@ -93,6 +93,28 @@ class ViaExpressaTest(unittest.TestCase):
         self.assertFalse(resultado["arquivos_sem_referencia"])
         amostra.assert_not_called()
 
+    def test_folheto_apto_usa_tipo_documento_e_remove_so_motivo_de_rota(self):
+        tipo = "folheto_ou_livreto_igreja"
+        destino = "folhetos_e_livretos"
+        self.item.update(estado="outro_tipo", fila_destino=destino)
+        self.item["evidencias"]["tipo_obra"] = tipo
+        self.ficha.update(tipo_documento=tipo, situacao="outro_tipo",
+                          nmAutor0="Igreja Exemplo",
+                          pendencias=f"Fora da fila de livros ({tipo}); encaminhar para {destino}.")
+        self.gravar_ficha()
+        self.item["ficha"] = self.ref(self.json)
+        resultado, amostra = self.simular()
+        self.assertEqual(1, resultado["totais"]["apto_material"])
+        self.assertEqual("documento", resultado["itens"][0]["tipo_api"])
+        amostra.assert_called_once()
+        self.ficha["pendencias"] = "autoria não comprovada"
+        self.gravar_ficha()
+        self.item["ficha"] = self.ref(self.json)
+        resultado, amostra = self.simular()
+        self.assertEqual("outro_tipo", resultado["itens"][0]["estado"])
+        self.assertIn("pendências além", " ".join(resultado["itens"][0]["motivos"]))
+        amostra.assert_not_called()
+
     def test_hash_diferente_bloqueia(self):
         self.pdf.write_bytes(self.pdf.read_bytes().replace(b"teste", b"troca"))
         resultado, amostra = self.simular()
@@ -220,6 +242,26 @@ class ViaExpressaTest(unittest.TestCase):
         lotes = envio.inventario_lotes(str(self.lote.parent))
         self.assertIn({"origem": str(sem_manifesto.resolve()), "pronto": False}, lotes)
         self.assertIn({"origem": str(self.lote.resolve()), "pronto": True}, lotes)
+
+    def test_ia_aprova_apenas_imprenta_conferida_na_edicao(self):
+        item = {**self.item, "motivos": ["cidade_edicao_ausente_no_pdf"]}
+        ficha = {**self.ficha, "lugar": "", "editora": "Editora Exemplo", "data": "2023",
+                 "nmAutor0": "Silva, Ana", "pendencias": "cidade_edicao_ausente_no_pdf"}
+        sha = self.item["pdf"]["sha256"]
+        trecho = "Curitiba: Editora Exemplo, 2023."
+        analise = {"hash_pdf": sha, "sugestoes": [
+            {"campo": "lugar", "valor": "Curitiba", "evidencias": [
+                {"pagina": 1, "trecho": trecho}]}]}
+        paginas = ["CIP\n" + trecho]
+        aprovada = envio.correcao_editorial(item, ficha, paginas, analise, sha)
+        self.assertEqual("Curitiba", aprovada["campos"]["lugar"])
+        for edicao in ("edicao_17", "edicao_18"):
+            for campo in ("bibliografia", "nota_completa", "autor_data"):
+                self.assertIn("Curitiba", aprovada["campos"]["chicago"][edicao][campo])
+        self.assertIsNone(envio.correcao_editorial(item, ficha, [trecho], analise, sha))
+        self.assertIsNone(envio.correcao_editorial(item, ficha, ["CIP\nOutro trecho"], analise, sha))
+        item["motivos"].append("prova_editorial")
+        self.assertIsNone(envio.correcao_editorial(item, ficha, paginas, analise, sha))
 
     def _configurar_envio(self):
         raiz = self.lote.parent / "livros"
