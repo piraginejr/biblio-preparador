@@ -22,23 +22,30 @@ def normalizar_origem(origem):
     return origem.rstrip("/")
 
 
-def listar_lotes(base):
+def inventario_lotes(base):
     base = normalizar_origem(base)
     if base.startswith("/"):
-        return [str(p) for p in sorted(Path(base).iterdir())
-                if p.is_dir() and (p / via.MANIFESTO).is_file()]
-    entradas = json.loads(via.executar_rclone(
+        return [{"origem": str(p), "pronto": (p / via.MANIFESTO).is_file()}
+                for p in sorted(Path(base).iterdir())
+                if p.is_dir() and not p.name.startswith((".", "_"))]
+    arquivos = json.loads(via.executar_rclone(
         "lsjson", "--recursive", "--max-depth", "2", "--files-only",
         "--include", f"/*/{via.MANIFESTO}", base, prazo=90))
+    pastas = json.loads(via.executar_rclone("lsjson", "--dirs-only", base, prazo=90))
+    presentes = {e["Path"] for e in arquivos}
     lotes = []
-    for entrada in entradas:
-        nome, barra, arquivo = via.texto(entrada.get("Path")).partition("/")
-        if not barra or arquivo != via.MANIFESTO or not re.fullmatch(r"[^/\\:\x00-\x1f]+", nome):
+    for entrada in pastas:
+        nome = via.texto(entrada.get("Path"))
+        if not re.fullmatch(r"[^/\\:\x00-\x1f]+", nome) or nome.startswith((".", "_")):
             continue
-        if not nome.startswith((".", "_")):
-            separador = "" if base.endswith(":") else "/"
-            lotes.append(base + separador + nome)
-    return sorted(lotes)
+        separador = "" if base.endswith(":") else "/"
+        lotes.append({"origem": base + separador + nome,
+                      "pronto": f"{nome}/{via.MANIFESTO}" in presentes})
+    return sorted(lotes, key=lambda lote: lote["origem"])
+
+
+def listar_lotes(base):
+    return [i["origem"] for i in inventario_lotes(base) if i["pronto"]]
 
 
 def pasta_controle(raiz):
@@ -83,14 +90,38 @@ def estado(raiz, origem):
         return {}
     sha = relatorio["manifesto_sha256"]
     envio = ler(arquivo_envio(raiz, origem, sha), {})
-    aptos = aprovados(relatorio)
     itens_envio = envio.get("itens", {})
+    detalhes = []
+    sugestoes = ler(pasta / ("ia-" + sha + ".json"), {})
+    contagem = Counter()
+    for i in relatorio["itens"]:
+        tombo = i.get("tombo_id")
+        r = itens_envio.get(tombo, {})
+        situacao = i["estado"]
+        if situacao == "ja_cadastrado" or r.get("estado") == "cadastrado":
+            contagem["cadastrado"] += 1
+            continue
+        if r.get("estado") in ("vinculado", "ja_cadastrado"):
+            contagem["cadastrado"] += 1
+            continue
+        if r.get("estado") in ("correspondencia", "revisar"):
+            situacao = r["estado"]
+        contagem[situacao] += 1
+        if situacao in ("correspondencia", "revisar", "outro_tipo"):
+            sugestao = sugestoes.get(tombo)
+            detalhes.append({
+                "tombo": tombo, "titulo": r.get("titulo") or i.get("titulo") or i.get("arquivo"),
+                "estado": situacao, "id": r.get("id"), "isbn": i.get("isbn"),
+                "motivo": r.get("motivo") or " | ".join(i.get("motivos", [])),
+                "destino": i.get("fila_destino"), "proximo_passo": i.get("proximo_passo"),
+                "ia": sugestao,
+            })
     return {
         "lote": relatorio["lote"], "revisao": relatorio["revisao"], "sha": sha,
         "totais": relatorio["totais"], "relatorio": True,
-        "motivo_bloqueio": bloqueio(relatorio),
-        "pendentes": len(aptos.keys() - itens_envio.keys()),
-        "enviados": dict(Counter(r["estado"] for r in itens_envio.values())),
+        "motivo_bloqueio": bloqueio(relatorio), "pendentes": contagem["apto"],
+        "correspondencias": contagem["correspondencia"], "andamento": dict(contagem),
+        "pendencias": detalhes, "enviados": dict(Counter(r["estado"] for r in itens_envio.values())),
         "ultimo_erro": envio.get("ultimo_erro"),
     }
 
@@ -121,7 +152,7 @@ def validar_lote(raiz, origem):
     print(json.dumps(relatorio["totais"], ensure_ascii=False), flush=True)
 
 
-def cadastrar(item, origem, bruto, raiz, api, preparo, sessao, chave):
+def cadastrar(item, origem, bruto, raiz, api, preparo, sessao, chave, *, rever=False):
     arquivos, hashes = via.referencias(origem, item, False)
     with origem.materializar(arquivos) as pasta:
         try:
@@ -132,13 +163,23 @@ def cadastrar(item, origem, bruto, raiz, api, preparo, sessao, chave):
         criterios = [{"titulo": ficha["titulo"]}]
         if ficha.get("isbn"):
             criterios.insert(0, {"isbn": ficha["isbn"]})
+        id_titulo = None
         for criterio in criterios:
             consulta = api.consultar_livro(sessao, chave, exato=True, **criterio)
             if consulta.get("encontrado") is True:
+                if "titulo" in criterio and rever:
+                    id_titulo = consulta.get("id")
+                    continue
                 return {"estado": "correspondencia", "id": consulta.get("id"),
-                        "criterio": next(iter(criterio))}
+                        "criterio": next(iter(criterio)),
+                        "motivo": "Correspondência no catálogo; confira a edição."}
             if consulta.get("encontrado") is not False:
                 raise RuntimeError("Consulta prévia inconclusiva")
+        if rever:
+            try:
+                api.verificar_titulo_para_cadastro(sessao, chave, ficha)
+            except api.RevisaoHomonimos as exc:
+                return {"estado": "correspondencia", "id": id_titulo, "motivo": str(exc)}
         if origem.manifesto() != bruto:
             raise RuntimeError("O manifesto mudou. Valide a nova revisão antes de enviar.")
         with tempfile.TemporaryDirectory(prefix=".via-expressa-", dir=raiz) as temp:
@@ -154,7 +195,7 @@ def cadastrar(item, origem, bruto, raiz, api, preparo, sessao, chave):
         raise RuntimeError(f"Cadastro não confirmado (HTTP {r.get('http_status')}). Confira o diário.")
 
 
-def enviar_lote(raiz, origem, sha):
+def enviar_lote(raiz, origem, sha, *, rever=False):
     relatorio = ler(controle_lote(raiz, origem) / "validacao.json")
     if not relatorio or relatorio["manifesto_sha256"] != via.digest(sha):
         raise ValueError("Valide a revisão selecionada antes de enviar.")
@@ -170,7 +211,9 @@ def enviar_lote(raiz, origem, sha):
     destino = arquivo_envio(raiz, origem, sha)
     execucao = ler(destino, {"manifesto_sha256": sha, "itens": {}})
     feitos = execucao["itens"]
-    candidatos = [i for i in candidatos if i["tombo_id"] not in feitos]
+    candidatos = [i for i in candidatos
+                  if (feitos.get(i["tombo_id"], {}).get("estado") == "correspondencia"
+                      if rever else i["tombo_id"] not in feitos)]
     if not candidatos:
         print("Nenhum livro apto pendente de envio.", flush=True)
         return
@@ -194,11 +237,14 @@ def enviar_lote(raiz, origem, sha):
                     r = {"estado": "revisar", "motivo": "Conferir tentativa no diário oficial",
                          "estado_diario": anterior.get("estado")}
                 else:
-                    r = cadastrar(item, lote, bruto, raiz, api, preparo, sessao, chave)
+                    r = cadastrar(item, lote, bruto, raiz, api, preparo, sessao, chave,
+                                  **({"rever": True} if rever else {}))
             except Exception as exc:
                 execucao["ultimo_erro"] = {"tombo": tombo, "motivo": str(exc)}
                 salvar(destino, execucao)
                 raise
+            if tombo in feitos:
+                execucao.setdefault("historico", {}).setdefault(tombo, []).append(feitos[tombo])
             feitos[tombo] = {"titulo": titulo, **r}
             execucao.pop("ultimo_erro", None)
             salvar(destino, execucao)
@@ -206,12 +252,88 @@ def enviar_lote(raiz, origem, sha):
                   + (f" · {r['motivo']}" if r.get("motivo") else ""), flush=True)
 
 
+def contexto_revisao(raiz, origem, sha, tombo):
+    pasta = controle_lote(raiz, origem)
+    relatorio = ler(pasta / "validacao.json", {})
+    if relatorio.get("manifesto_sha256") != via.digest(sha) or not relatorio.get("revisao_confirmada"):
+        raise ValueError("Valide a revisão atual do lote.")
+    registro = next((i for i in relatorio["itens"] if i.get("tombo_id") == tombo), None)
+    if not registro:
+        raise ValueError("Tombo não consta da revisão validada.")
+    lote = via.OrigemLocal(origem) if origem.startswith("/") else via.OrigemRclone(origem)
+    bruto = lote.manifesto()
+    if hashlib.sha256(bruto).hexdigest() != sha:
+        raise ValueError("O manifesto mudou. Valide novamente.")
+    item = next(i for i in json.loads(bruto)["itens"] if i.get("tombo_id") == tombo)
+    return pasta, registro, lote, item
+
+
+def vincular(raiz, origem, sha, tombo, id_remoto, motivo):
+    _, _, _, item = contexto_revisao(raiz, origem, sha, tombo)
+    arquivo = arquivo_envio(raiz, origem, sha)
+    execucao = ler(arquivo, {})
+    anterior = execucao.get("itens", {}).get(tombo, {})
+    if anterior.get("estado") != "correspondencia":
+        raise ValueError("Este tombo não tem correspondência aberta para vincular.")
+    if not re.fullmatch(r"[1-9][0-9]*", id_remoto or "") or not via.texto(motivo):
+        raise ValueError("Informe o ID conferido e a evidência de que é a mesma edição.")
+    api = via.carregar_motor("api_via_vinculo", "enviar-livro-api.py")
+    chave = api.ler_chave_chaves() or os.environ.get("BIBLIO_API_KEY")
+    if not chave:
+        raise ValueError("Configure a chave da API.")
+    with api.criar_sessao_api() as sessao:
+        sessao.max_redirects = 0
+        r = api.post_consulta_com_espera(sessao, chave, {
+            "action": "consultar_livro", "id": int(id_remoto)})
+        q = r.json()
+    if r.status_code != 200 or q.get("encontrado") is not True or str(q.get("id")) != id_remoto:
+        raise ValueError("O catálogo não confirmou o ID informado.")
+    isbn_lote = api.normalizar_isbn_consulta(item.get("isbn"))
+    isbn_catalogo = api.normalizar_isbn_consulta(q.get("isbn"))
+    if isbn_lote and isbn_catalogo and isbn_lote != isbn_catalogo:
+        raise ValueError("O ISBN do registro é diferente. Confira como nova edição.")
+    execucao.setdefault("historico", {}).setdefault(tombo, []).append(anterior)
+    execucao["itens"][tombo] = {"estado": "vinculado", "id": int(id_remoto),
+                                "titulo": q.get("titulo"), "motivo": motivo,
+                                "isbn": isbn_catalogo, "confirmado_em": api.agora()}
+    salvar(arquivo, execucao)
+    print(f"{tombo} vinculado ao ID {id_remoto}.", flush=True)
+
+
+def analisar_pendencia(raiz, origem, sha, tombo):
+    import consultar_claude
+
+    pasta, registro, lote, item = contexto_revisao(raiz, origem, sha, tombo)
+    if registro["estado"] != "revisar":
+        raise ValueError("Selecione um item que precisa de revisão bibliográfica.")
+    if not consultar_claude.status()["ativo"]:
+        raise ValueError("Ative a IA no Biblio e autorize a análise das páginas selecionadas.")
+    arquivos, hashes = via.referencias(lote, item, False)
+    prep = via.carregar_motor("preparo_via_ia", "preparar-livros.py")
+    api = via.carregar_motor("api_via_ia", "enviar-livro-api.py")
+    with lote.materializar(arquivos) as local:
+        pdf = via.resolver(local, str(arquivos["pdf"]), *via.ANEXOS["pdf"][1:])
+        if api.sha256(pdf) != hashes["pdf"]:
+            raise ValueError("O PDF é diferente do manifesto.")
+        # A IA pode sugerir evidências. A promoção depende de nova revisão do lote.
+        paginas = prep.paginas_pdftotext(str(pdf), ate=40)
+        analise = consultar_claude.analisar(pdf, paginas, contexto={"titulo": item.get("titulo")})
+    caminho = pasta / ("ia-" + sha + ".json")
+    sugestoes = ler(caminho, {})
+    sugestoes[tombo] = analise
+    salvar(caminho, sugestoes)
+    print(f"{tombo}: {analise.get('estado', 'analisado')} · {analise.get('motivo', '')}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("acao", choices=("validar", "enviar"))
+    parser.add_argument("acao", choices=("validar", "enviar", "rever", "vincular", "ia"))
     parser.add_argument("--raiz", type=Path, required=True)
     parser.add_argument("--origem", required=True)
     parser.add_argument("--sha")
+    parser.add_argument("--tombo")
+    parser.add_argument("--id-remoto")
+    parser.add_argument("--motivo")
     args = parser.parse_args()
     try:
         origem = normalizar_origem(args.origem)
@@ -219,8 +341,12 @@ def main():
         with local.trava_execucao(args.raiz, "Via Expressa"):
             if args.acao == "validar":
                 validar_lote(args.raiz, origem)
+            elif args.acao == "vincular":
+                vincular(args.raiz, origem, args.sha, args.tombo, args.id_remoto, args.motivo)
+            elif args.acao == "ia":
+                analisar_pendencia(args.raiz, origem, args.sha, args.tombo)
             else:
-                enviar_lote(args.raiz, origem, args.sha)
+                enviar_lote(args.raiz, origem, args.sha, rever=args.acao == "rever")
     except Exception as exc:
         print(f"Via Expressa interrompida: {exc}", file=sys.stderr)
         return 2

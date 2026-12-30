@@ -214,6 +214,14 @@ HTML = r"""<!doctype html>
           <a id="expressaEnvio" hidden>resultados de envio</a>
         </div>
         <p id="expressaResumo" role="status" class="muted">Selecione um lote preparado para validar.</p>
+        <p id="expressaSemManifesto" class="muted" hidden></p>
+        <div class="actions">
+          <button id="expressaRever" class="secondary" onclick="confirmarRevisaoExpressa()" hidden>reavaliar correspondências</button>
+        </div>
+        <details id="expressaPendencias" hidden>
+          <summary>Pendências por livro</summary>
+          <div id="expressaPendenciasLista"></div>
+        </details>
         <details>
           <summary>Chave da API neste Mac</summary>
           <div class="actions">
@@ -431,6 +439,10 @@ async function listarExpressa(){
     const select = $('expressaLote');
     select.replaceChildren(new Option('Selecione um lote', ''));
     for(const origem of dados.lotes) select.add(new Option(origem.split('/').pop(), origem));
+    const semManifesto = dados.sem_manifesto || [];
+    $('expressaSemManifesto').hidden = !semManifesto.length;
+    $('expressaSemManifesto').textContent = semManifesto.length ?
+      'Pastas aguardando manifesto: ' + semManifesto.map(p=>p.split('/').pop()).join(', ') : '';
     select.value = dados.lotes.includes(loteExpressa) ? loteExpressa : '';
     await estadoExpressa(select.value);
     if (!dados.lotes.length) $('expressaResumo').textContent = 'Nenhum lote encontrado nessa pasta.';
@@ -443,6 +455,8 @@ async function estadoExpressa(origem){
   $('expressaEnviar').disabled = true;
   $('expressaRelatorio').hidden = true;
   $('expressaEnvio').hidden = true;
+  $('expressaRever').hidden = true;
+  $('expressaPendencias').hidden = true;
   if (!origem) {
     $('expressaResumo').textContent = 'Selecione um lote preparado para validar.';
     return;
@@ -457,14 +471,15 @@ async function estadoExpressa(origem){
       $('expressaResumo').textContent = 'Este lote ainda precisa ser validado.';
       return;
     }
-    const t = d.totais;
-    const e = d.enviados || {};
-    const totalEnvio = Object.values(e).reduce((a,b)=>a+b,0);
+    const t = d.andamento || {};
+    const totalEnvio = Object.values(d.enviados || {}).reduce((a,b)=>a+b,0);
     $('expressaResumo').textContent =
-      `Revisão ${d.revisao || 'sem data'}. ${t.aptos} aptos, ${t.revisar} em revisão, ${t.outro_tipo || 0} de outros tipos. ` +
-      `${(t.ja_cadastrado || 0) + (e.cadastrado || 0) + (e.ja_cadastrado || 0)} cadastrados, ` +
-      `${e.correspondencia || 0} com correspondência no catálogo, ${e.revisar || 0} bloqueados no envio e ${d.pendentes} por enviar. ` +
+      `Revisão ${d.revisao || 'sem data'}. ${t.cadastrado || 0} confirmados, ${d.pendentes} por enviar, ` +
+      `${d.correspondencias} correspondências, ${t.revisar || 0} em revisão e ${t.outro_tipo || 0} de outros tipos. ` +
       (d.motivo_bloqueio || (d.ultimo_erro ? `Última interrupção em ${d.ultimo_erro.tombo}: ${d.ultimo_erro.motivo}` : ''));
+    $('expressaRever').hidden = !d.correspondencias;
+    $('expressaRever').disabled = !!d.motivo_bloqueio;
+    renderizarPendenciasExpressa(d.pendencias || [], origem, d.sha);
     $('expressaRelatorio').href = '/api/via-expressa' + consulta + '&relatorio=validacao';
     $('expressaRelatorio').hidden = false;
     $('expressaEnvio').href = '/api/via-expressa' + consulta + '&relatorio=envio';
@@ -472,6 +487,81 @@ async function estadoExpressa(origem){
     $('expressaEnviar').textContent = totalEnvio || d.ultimo_erro ? 'retomar envio' : 'enviar aptos';
     $('expressaEnviar').disabled = !d.pendentes || !!d.motivo_bloqueio;
   } catch(e) { $('expressaResumo').textContent = e.message; }
+}
+function renderizarPendenciasExpressa(itens, origem, sha){
+  const lista = $('expressaPendenciasLista');
+  lista.replaceChildren();
+  $('expressaPendencias').hidden = !itens.length;
+  const nomes = {correspondencia:'Conferir catálogo', revisar:'Revisão', outro_tipo:'Outro tipo'};
+  for(const i of itens){
+    const linha = document.createElement('div');
+    linha.className = 'progress-card';
+    const titulo = document.createElement('b');
+    titulo.textContent = `${i.tombo || ''} · ${i.titulo || 'Sem título'}`;
+    const texto = document.createElement('p');
+    texto.textContent = [nomes[i.estado], i.motivo, i.destino, i.proximo_passo].filter(Boolean).join(' · ');
+    linha.append(titulo, texto);
+    if(i.estado === 'correspondencia'){
+      if (i.id && Number.isSafeInteger(Number(i.id))){
+        const a = document.createElement('a');
+        a.href = 'https://biblio.pibcuritiba.org.br/livros/' + Number(i.id);
+        a.target = '_blank';
+        a.textContent = 'Conferir ficha ' + i.id;
+        linha.append(a, document.createTextNode(' '));
+      }
+      const id = document.createElement('input');
+      id.setAttribute('aria-label','ID conferido no catálogo');
+      id.placeholder = 'ID conferido';
+      id.inputMode = 'numeric';
+      if(i.id) id.value = i.id;
+      const motivo = document.createElement('input');
+      motivo.setAttribute('aria-label','Evidência de que é a mesma edição');
+      motivo.placeholder = 'Evidência da mesma edição';
+      const botao = document.createElement('button');
+      botao.className = 'secondary';
+      botao.textContent = 'vincular ao catálogo';
+      botao.onclick = () => {
+        if(!id.value.trim() || !motivo.value.trim()) {
+          $('expressaResumo').textContent = 'Informe o ID e a evidência de que é a mesma edição.';
+          return;
+        }
+        iniciarExpressa('vincular', origem, sha, {tombo:i.tombo, id_remoto:id.value.trim(), motivo:motivo.value.trim()});
+      };
+      linha.append(id, motivo, botao);
+    } else if(i.estado === 'revisar' && i.tombo){
+      const botao = document.createElement('button');
+      botao.className = 'secondary';
+      botao.textContent = 'analisar com IA';
+      botao.onclick = () => abrirModal({
+        titulo:'Analisar páginas selecionadas?',
+        texto:'A IA configurada no Biblio vai consultar uma amostra do PDF e registrar hipóteses e evidências.',
+        confirmarTexto:'Analisar com IA',
+        acao:()=>iniciarExpressa('ia', origem, sha, {tombo:i.tombo})
+      });
+      linha.append(botao);
+      if (i.ia){
+        const prova = document.createElement('details');
+        const resumo = document.createElement('summary');
+        resumo.textContent = 'Resultado da análise';
+        const resultado = document.createElement('pre');
+        resultado.style.whiteSpace = 'pre-wrap';
+        resultado.textContent = JSON.stringify(i.ia, null, 2);
+        prova.append(resumo, resultado);
+        linha.append(prova);
+      }
+    }
+    lista.append(linha);
+  }
+}
+function confirmarRevisaoExpressa(){
+  const {sha, correspondencias} = resumoExpressa;
+  const origem = loteExpressa;
+  abrirModal({
+    titulo:'Reavaliar correspondências no catálogo?',
+    texto:`Conferir ${correspondencias} correspondências. O motor cadastra os livros que o remetente oficial distinguir dos registros existentes.`,
+    confirmarTexto:'Reavaliar e enviar os distintos',
+    acao:()=>iniciarExpressa('rever', origem, sha)
+  });
 }
 async function guardarChaveExpressa(){
   const input = $('expressaChave');
@@ -493,12 +583,13 @@ function confirmarExpressa(){
     acao:()=>iniciarExpressa('enviar', origem, sha)
   });
 }
-async function iniciarExpressa(acao, origem=loteExpressa, sha){
+async function iniciarExpressa(acao, origem=loteExpressa, sha, opcoes={}){
   try {
-    const dados = await api('/api/via-expressa', {acao, origem, sha});
+    const dados = await api('/api/via-expressa', {acao, origem, sha, ...opcoes});
     jobAtual = dados.job_id;
     $('expressaValidar').disabled = true;
     $('expressaEnviar').disabled = true;
+    $('expressaRever').disabled = true;
     atualizarJob();
   } catch(e) { $('expressaResumo').textContent = e.message; }
 }
@@ -764,11 +855,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if acao == "listar":
                 base = expressa.normalizar_origem(dados.get("base"))
-                lotes = expressa.listar_lotes(base)
+                pastas = expressa.inventario_lotes(base)
                 caminho = expressa.pasta_controle(self.raiz) / "origem.json"
                 config = expressa.ler(caminho, {})
                 expressa.salvar(caminho, {**config, "base": base})
-                self._json({"lotes": lotes})
+                self._json({"lotes": [i["origem"] for i in pastas if i["pronto"]],
+                            "sem_manifesto": [i["origem"] for i in pastas if not i["pronto"]]})
                 return
             if acao in ("limpeza_previa", "limpeza_executar"):
                 catalogo = expressa.normalizar_origem(dados.get("catalogo"))
@@ -788,20 +880,36 @@ class Handler(BaseHTTPRequestHandler):
                 expressa.salvar(caminho, {**expressa.ler(caminho, {}), "catalogo": catalogo})
                 self._json({"job_id": job.id})
                 return
-            if acao not in ("validar", "enviar"):
+            if acao not in ("validar", "enviar", "rever", "vincular", "ia"):
                 raise ValueError("Ação da Via Expressa desconhecida")
             origem = expressa.normalizar_origem(dados.get("origem"))
             comando = svc.python_cmd("via_expressa_envio.py", acao, "--raiz", str(self.raiz),
                                      "--origem", origem)
-            titulo = "Via Expressa · Validação"
-            if acao == "enviar":
+            titulos = {"validar": "Validação", "enviar": "Envio",
+                       "rever": "Reavaliação de correspondências", "vincular": "Vínculo com catálogo",
+                       "ia": "Análise bibliográfica com IA"}
+            titulo = "Via Expressa · " + titulos[acao]
+            if acao != "validar":
                 sha = expressa.via.digest(dados.get("sha"))
                 estado = expressa.estado(self.raiz, origem)
-                if (estado.get("sha") != sha or estado.get("motivo_bloqueio")
-                        or not estado.get("pendentes")):
-                    raise ValueError("Selecione uma revisão validada com livros pendentes.")
+                if estado.get("sha") != sha:
+                    raise ValueError("Valide a revisão atual antes de continuar.")
+                if acao in ("enviar", "rever"):
+                    quantidade = estado["pendentes" if acao == "enviar" else "correspondencias"]
+                    if estado.get("motivo_bloqueio") or not quantidade:
+                        raise ValueError("A revisão não tem itens pendentes para esta ação.")
                 comando.extend(["--sha", sha])
-                titulo = "Via Expressa · Envio"
+            if acao in ("vincular", "ia"):
+                tombo = expressa.via.texto(dados.get("tombo"))
+                if not tombo:
+                    raise ValueError("Selecione um tombo.")
+                comando.append("--tombo=" + tombo)
+            if acao == "vincular":
+                id_remoto = expressa.via.texto(dados.get("id_remoto"))
+                motivo = expressa.via.texto(dados.get("motivo"))
+                if not re.fullmatch(r"[1-9][0-9]*", id_remoto) or not motivo:
+                    raise ValueError("Informe o ID e a evidência da edição.")
+                comando.extend(["--id-remoto=" + id_remoto, "--motivo=" + motivo])
             job = svc.JOBS.iniciar(titulo, [svc.Etapa(titulo, comando)], exclusivo=True)
             caminho = expressa.pasta_controle(self.raiz) / "origem.json"
             expressa.salvar(caminho, {**expressa.ler(caminho, {}), "ultima": origem})

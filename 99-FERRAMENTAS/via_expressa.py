@@ -172,12 +172,13 @@ class OrigemRclone:
             yield raiz
 
 
-def referencias(origem, item, legado):
+def referencias(origem, item, legado, *, conferir=True):
     arquivos, hashes = {}, {}
     for papel, (chave, pasta, extensoes) in ANEXOS.items():
         if legado:
             rel = caminho_relativo(origem.nome, item.get(chave), pasta, extensoes, True)
-            origem.conferir(rel, None)
+            if conferir:
+                origem.conferir(rel, None)
             arquivos[papel] = rel
             continue
         ref = objeto(item.get(papel), papel)
@@ -185,7 +186,8 @@ def referencias(origem, item, legado):
         tamanho = ref.get("tamanho_bytes")
         if type(tamanho) is not int or tamanho <= 0:
             raise ValueError(f"tamanho inválido: {papel}")
-        origem.conferir(rel, ref)
+        if conferir:
+            origem.conferir(rel, ref)
         arquivos[papel] = rel
         hashes[papel] = digest(ref.get("sha256"))
     if legado:
@@ -337,13 +339,19 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
             item = objeto(entrada, "item")
             tombo = texto(item.get("tombo_id"))
             estado = item.get("estado", "apto" if legado else None)
-            registro.update(tombo_id=tombo, estado_manifesto=estado, arquivo=texto(item.get("arquivo")))
+            registro.update(tombo_id=tombo, estado_manifesto=estado, arquivo=texto(item.get("arquivo")),
+                            titulo=texto(item.get("titulo")), isbn=texto(item.get("isbn")))
             if not tombo or tombos[tombo] != 1 or estado not in ("apto", "revisar", "outro_tipo"):
                 raise ValueError("tombo ausente, repetido ou estado inválido")
-            arquivos, hashes = referencias(origem, item, legado)
+            arquivos, hashes = referencias(origem, item, legado, conferir=False)
             usados.update(arquivos.values())
             declarados[hashes["pdf"]] += 1
             registro["sha256_pdf"] = hashes["pdf"]
+            anterior = diario.get(hashes["pdf"], {})
+            if anterior.get("estado") == "cadastrado" and anterior.get("id_remoto"):
+                registro.update(estado="ja_cadastrado", id_remoto=anterior["id_remoto"])
+                continue
+            referencias(origem, item, legado)
             if estado != "apto":
                 registro["estado"] = estado
                 motivos = item.get("motivos", [])
@@ -365,10 +373,6 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
             if declarados[hashes["pdf"]] != 1:
                 raise ValueError("mesmo PDF declarado mais de uma vez no lote")
             if hashes["pdf"] in diario:
-                anterior = diario[hashes["pdf"]]
-                if anterior.get("estado") == "cadastrado":
-                    registro.update(estado="ja_cadastrado", id_remoto=anterior.get("id_remoto"))
-                    continue
                 raise ValueError("PDF já consta no diário oficial da instalação; conferir estado")
             with origem.materializar(arquivos) as lote_local:
                 _, registro["amostra_pdf"] = validar_trio(

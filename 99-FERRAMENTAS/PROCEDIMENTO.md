@@ -235,6 +235,20 @@ do cadastro. **Retomar envio** preserva os resultados anteriores e consulta o
 diário oficial. Uma tentativa que já consta no diário e ainda exige
 conferência não é repetida automaticamente.
 
+Na tela de resultados, os cadastros do diário continuam confirmados quando
+os PDFs saem do lote. **Pendências por livro** mostra o motivo, o próximo passo
+e o destino registrado para os outros tipos. Use **Reavaliar correspondências**
+para enviar apenas os casos que o remetente oficial distingue após consulta.
+Para vincular a mesma edição, confira a ficha no catálogo, informe o ID e
+registre a evidência. O vínculo não cria nem altera o registro remoto.
+
+**Analisar com IA** examina páginas selecionadas de uma pendência
+bibliográfica quando o provedor já está configurado e autorizado. O resultado
+fica junto à revisão do lote. Quando houver evidência suficiente ou outro
+exemplar, publique uma revisão corrigida do manifesto e use **Validar lote**
+para reaplicar as travas. Pastas sem manifesto aparecem como aguardando
+publicação. Uma sugestão sem evidência não fecha uma pendência.
+
 Para limpar cópias de trabalho, informe a pasta de backup **Catálogo** em
 **Enviar**, gere a prévia e confirme a ação. O motor confere o ID remoto no
 diário e o SHA-256 do PDF dentro da pasta desse ID no backup. Antes de mover
