@@ -2,6 +2,7 @@
 """Backups de entrega imutáveis: valida, copia e reconcilia sem sobrescrever."""
 
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -21,6 +22,8 @@ KINGSTON_VOLUME = Path("/Volumes/kingston projetos")
 KINGSTON = KINGSTON_VOLUME / "projetos/revista"
 HEX64 = re.compile(r"[0-9a-f]{64}")
 HEX40 = re.compile(r"[0-9a-f]{40}")
+CONTEXTO_NOME = "REVISTA_CONTEXTO_E_CONTINUIDADE.md"
+CONTEXTO = ROOT / "docs" / CONTEXTO_NOME
 
 
 def digest(path):
@@ -42,7 +45,7 @@ def ler_marca(archive):
     return parts[0]
 
 
-def copiar_verificado(src, dest, esperado):
+def copiar_verificado(src, dest, esperado, privado=False):
     """Cria nova cópia; um destino divergente fica intocado."""
     if src.is_symlink() or dest.is_symlink():
         raise ValueError("link simbólico inesperado")
@@ -59,7 +62,8 @@ def copiar_verificado(src, dest, esperado):
     # Nunca copiar sobre um caminho que já exista; conferir o arquivo recém-criado.
     criada = False
     try:
-        with dest.open("xb") as out, src.open("rb") as source:
+        mode = 0o600 if privado else 0o666
+        with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as out, src.open("rb") as source:
             criada = True
             shutil.copyfileobj(source, out, 1024 * 1024)
             out.flush()
@@ -87,7 +91,113 @@ def sincronizar_arquivo(archive, destino, volume=None):
         return {"estado": "pendente", "motivo": str(exc)}
 
 
-def sincronizar(backups=BACKUPS, dropbox=DROPBOX, kingston=KINGSTON, volume=KINGSTON_VOLUME):
+def pasta_privada(p):
+    """Cria somente a subpasta de um destino já existente; rejeita links."""
+    if p.is_symlink():
+        raise ValueError("pasta de continuidade é link simbólico")
+    p.mkdir(mode=0o700, exist_ok=True)
+    if not p.is_dir():
+        raise ValueError("pasta de continuidade inválida")
+    return p
+
+
+def gravar_recibo(recibos, nome, r):
+    fd, tmp = tempfile.mkstemp(dir=recibos, prefix=".recibo-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump({**r, "conferido_em": datetime.now().astimezone().isoformat()}, out, ensure_ascii=False, indent=2)
+            out.write("\n")
+        os.replace(tmp, recibos / nome)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def snapshot_continuar(contexto, historico):
+    """Guarda uma revisão por hash, mesmo quando nenhum destino está online."""
+    if contexto.is_symlink() or not contexto.is_file():
+        raise ValueError("documento de continuidade ausente ou inválido")
+    dados = contexto.read_bytes()
+    if not dados or not dados.decode("utf-8").strip():
+        raise ValueError("documento de continuidade vazio")
+    sha = hashlib.sha256(dados).hexdigest()
+    alvo = historico / (sha + ".md")
+    fd, tmp = tempfile.mkstemp(dir=historico, prefix=".revisao-")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(dados)
+            out.flush()
+            os.fsync(out.fileno())
+        copiar_verificado(Path(tmp), alvo, sha, privado=True)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return alvo
+
+
+def copiar_continuidade(historico, atual, destino, volume=None):
+    """Versões imutáveis e uma cópia atual. Nunca substitui edição desconhecida."""
+    try:
+        if volume is not None and (not volume.is_dir() or not os.path.ismount(volume)):
+            raise ValueError("volume não montado")
+        if not destino.is_dir():
+            raise ValueError("pasta de destino ausente")
+        pasta = pasta_privada(destino / "continuidade")
+        arquivo = pasta / CONTEXTO_NOME
+        hist = pasta_privada(pasta / "historico")
+        versoes = sorted(p for p in historico.glob("*.md") if HEX64.fullmatch(p.stem))
+        for p in versoes:
+            copiar_verificado(p, hist / p.name, p.stem, privado=True)
+        sha = atual.stem
+        if arquivo.is_symlink():
+            raise ValueError("documento de destino é link simbólico")
+        if not arquivo.exists():
+            copiar_verificado(atual, arquivo, sha, privado=True)
+        else:
+            anterior = digest(arquivo)
+            if anterior != sha:
+                # Só substituir uma cópia que sabemos ser nossa, já arquivada.
+                if anterior not in {p.stem for p in versoes}:
+                    raise FileExistsError("edição divergente no destino; preservada")
+                if digest(hist / (anterior + ".md")) != anterior:
+                    raise ValueError("revisão anterior não está preservada")
+                fd, tmp = tempfile.mkstemp(dir=pasta, prefix=".atualizando-")
+                try:
+                    with os.fdopen(fd, "wb") as out, atual.open("rb") as source:
+                        shutil.copyfileobj(source, out)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    if digest(Path(tmp)) != sha or arquivo.is_symlink() or digest(arquivo) != anterior:
+                        raise ValueError("cópia ou destino alterado durante a atualização")
+                    os.replace(tmp, arquivo)
+                finally:
+                    Path(tmp).unlink(missing_ok=True)
+        if digest(arquivo) != sha:
+            raise ValueError("hash do documento atual divergente")
+        return {"estado": "verificado", "sha256": sha, "versoes": len(versoes)}
+    except (OSError, ValueError) as exc:
+        return {"estado": "pendente", "motivo": str(exc)}
+
+
+def registrar_continuidade(backups, contexto, dropbox=None, kingston=None, volume=None):
+    """Só um processo por vez; copia exclusivamente o documento autorizado."""
+    backups.mkdir(parents=True, exist_ok=True)
+    pasta = pasta_privada(backups / "continuidade")
+    historico = pasta_privada(pasta / "historico")
+    with (pasta / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        atual = snapshot_continuar(contexto, historico)
+        if dropbox is None and kingston is None:
+            return atual
+        r = {
+            "arquivo": CONTEXTO_NOME, "sha256": atual.stem,
+            "dropbox_pasta_local": copiar_continuidade(historico, atual, dropbox),
+            "kingston": copiar_continuidade(historico, atual, kingston, volume),
+        }
+        r["dropbox_pasta_local"]["nuvem"] = "conferir sincronização/recibo do Dropbox separadamente"
+        return r
+
+
+def sincronizar(backups=BACKUPS, dropbox=DROPBOX, kingston=KINGSTON, volume=KINGSTON_VOLUME, contexto=None):
     """Retentativa idempotente; só considera ZIPs com marca pronta."""
     backups.mkdir(parents=True, exist_ok=True)
     recibos = backups / "recibos"
@@ -103,17 +213,16 @@ def sincronizar(backups=BACKUPS, dropbox=DROPBOX, kingston=KINGSTON, volume=KING
         }
         r["dropbox_pasta_local"]["nuvem"] = "conferir sincronização/recibo do Dropbox separadamente"
         tudo &= all(r[d]["estado"] == "verificado" for d in ("dropbox_pasta_local", "kingston"))
-        target = recibos / (archive.name + ".json")
-        # Substituir somente o recibo próprio, jamais o backup.
-        fd, tmp = tempfile.mkstemp(dir=recibos, prefix=".recibo-")
+        gravar_recibo(recibos, archive.name + ".json", r)
+        print(json.dumps(r, ensure_ascii=False))
+    if contexto is not None:
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as out:
-                json.dump({**r, "conferido_em": datetime.now().astimezone().isoformat()}, out, ensure_ascii=False, indent=2)
-                out.write("\n")
-            os.replace(tmp, target)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+            r = registrar_continuidade(backups, contexto, dropbox, kingston, volume)
+            tudo &= all(r[d]["estado"] == "verificado" for d in ("dropbox_pasta_local", "kingston"))
+        except (OSError, ValueError) as exc:
+            r = {"arquivo": CONTEXTO_NOME, "estado": "pendente", "motivo": str(exc)}
+            tudo = False
+        gravar_recibo(recibos, "continuidade.json", r)
         print(json.dumps(r, ensure_ascii=False))
     return tudo
 
@@ -211,11 +320,15 @@ def main():
     build.add_argument("--legado", required=True)
     build.add_argument("--main", required=True)
     sub.add_parser("sincronizar")
+    sub.add_parser("registrar-contexto")
     args = parser.parse_args()
     if args.cmd == "preparar":
         preparar(ROOT, args.nome, args.mac, args.legado, args.main)
         return 0
-    return 0 if sincronizar() else 2
+    if args.cmd == "registrar-contexto":
+        print(registrar_continuidade(BACKUPS, CONTEXTO))
+        return 0
+    return 0 if sincronizar(contexto=CONTEXTO) else 2
 
 
 if __name__ == "__main__":

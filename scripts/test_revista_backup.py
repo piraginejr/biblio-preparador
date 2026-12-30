@@ -115,5 +115,90 @@ class AtivadorTest(unittest.TestCase):
         self.assertEqual(self.plist.read_bytes(), previous)
 
 
+class ContinuidadeTest(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.p = Path(td.name)
+        self.backups = self.p / "backups"
+        self.contexto = self.p / b.CONTEXTO_NOME
+        self.contexto.write_text("primeira revisão", encoding="utf-8")
+        self.d, self.k = self.p / "dropbox", self.p / "kingston"
+        self.d.mkdir()
+        self.k.mkdir()
+
+    def sync(self, mounted=True):
+        with patch("os.path.ismount", return_value=mounted):
+            return b.sincronizar(self.backups, self.d, self.k, self.k, self.contexto)
+
+    def atual(self, destino):
+        return destino / "continuidade" / b.CONTEXTO_NOME
+
+    def test_primeira_copia_e_repeticao_sem_nova_revisao(self):
+        self.assertTrue(self.sync())
+        self.assertTrue(self.sync())
+        for d in (self.d, self.k):
+            self.assertEqual(self.atual(d).read_bytes(), self.contexto.read_bytes())
+            self.assertEqual(len(list((d / "continuidade/historico").glob("*.md"))), 1)
+
+    def test_atualiza_preservando_revisao_anterior_e_checkout(self):
+        antiga = self.contexto.read_bytes()
+        sha = b.digest(self.contexto)
+        docs = self.d / "docs"
+        docs.mkdir()
+        (docs / b.CONTEXTO_NOME).write_bytes(b"checkout anterior")
+        self.assertTrue(self.sync())
+        self.contexto.write_text("segunda revisão", encoding="utf-8")
+        self.assertTrue(self.sync())
+        for d in (self.d, self.k):
+            self.assertEqual(self.atual(d).read_bytes(), self.contexto.read_bytes())
+            self.assertEqual((d / "continuidade/historico" / (sha + ".md")).read_bytes(), antiga)
+        self.assertEqual((docs / b.CONTEXTO_NOME).read_bytes(), b"checkout anterior")
+
+    def test_versoes_enquanto_kingston_desmontado(self):
+        sha = b.digest(self.contexto)
+        self.assertFalse(self.sync(mounted=False))
+        self.assertFalse((self.k / "continuidade").exists())
+        self.contexto.write_text("segunda revisão", encoding="utf-8")
+        self.assertFalse(self.sync(mounted=False))
+        self.assertTrue(self.sync())
+        self.assertTrue((self.k / "continuidade/historico" / (sha + ".md")).is_file())
+        self.assertEqual(self.atual(self.k).read_bytes(), self.contexto.read_bytes())
+
+    def test_preserva_edicao_desconhecida_no_destino(self):
+        self.assertTrue(self.sync())
+        self.atual(self.d).write_bytes(b"edicao feita pelo operador")
+        self.contexto.write_text("segunda revisão", encoding="utf-8")
+        self.assertFalse(self.sync())
+        self.assertEqual(self.atual(self.d).read_bytes(), b"edicao feita pelo operador")
+        self.assertEqual(self.atual(self.k).read_bytes(), self.contexto.read_bytes())
+
+    def test_registro_local_imediato_de_multiplas_revisoes(self):
+        a = b.registrar_continuidade(self.backups, self.contexto)
+        self.contexto.write_text("segunda revisão", encoding="utf-8")
+        c = b.registrar_continuidade(self.backups, self.contexto)
+        self.assertNotEqual(a, c)
+        self.assertTrue(self.sync())
+        self.assertTrue((self.k / "continuidade/historico" / a.name).is_file())
+
+    def test_nao_substitui_documento_quando_origem_falta_ou_vazia(self):
+        self.assertTrue(self.sync())
+        anterior = self.atual(self.d).read_bytes()
+        self.contexto.unlink()
+        self.assertFalse(self.sync())
+        self.contexto.write_bytes(b"")
+        self.assertFalse(self.sync())
+        self.assertEqual(self.atual(self.d).read_bytes(), anterior)
+
+    def test_historico_corrompido_nao_e_sobrescrito(self):
+        sha = b.digest(self.contexto)
+        self.assertTrue(self.sync())
+        alvo = self.k / "continuidade/historico" / (sha + ".md")
+        alvo.write_bytes(b"divergente")
+        self.contexto.write_text("segunda revisão", encoding="utf-8")
+        self.assertFalse(self.sync())
+        self.assertEqual(alvo.read_bytes(), b"divergente")
+
+
 if __name__ == "__main__":
     unittest.main()
