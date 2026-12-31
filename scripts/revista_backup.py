@@ -230,6 +230,16 @@ def sincronizar(backups=BACKUPS, dropbox=DROPBOX, kingston=KINGSTON, volume=KING
             tudo = False
             gravar_recibo(recibos, "ambiente-inventario.json",
                           {"estado": "pendente", "motivo": str(exc)})
+    if (backups / "ambiente/operacional-automatico.json").exists():
+        try:
+            import ambiente_biblio
+            arquivo = ambiente_biblio.operacional_automatico(backups)
+            gravar_recibo(recibos, "ambiente-operacional.json",
+                          {"estado": "capturado", "arquivo": arquivo.name})
+        except (OSError, ValueError) as exc:
+            tudo = False
+            gravar_recibo(recibos, "ambiente-operacional.json",
+                          {"estado": "pendente", "motivo": str(exc)})
     archives = list(backups.glob("backup-motor-*.zip"))
     archives.extend(backups.glob("backup-ambiente-*.tar.gz"))
     privados = list((backups / ACERVO_VIA_EXPRESSA).glob("*.zip"))
