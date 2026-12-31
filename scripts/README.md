@@ -125,6 +125,59 @@ substituído por uma pasta fictícia. O recibo por ZIP fica em
 `backups/recibos/`. A automação replica snapshots gerados; não captura
 automaticamente a ficha original nem implementa um banco multiusuário.
 
+## Cópia do runtime operacional conda
+
+A camada gerenciada de testes (CPython do CLT) não equivale ao ambiente
+operacional do aplicativo. Quando o ambiente original conda for encontrado
+e conferido, capturar sua instalação sem interromper o motor:
+
+```sh
+PYTHONPYCACHEPREFIX=/private/tmp/biblio-pycache python3 -B scripts/ambiente_biblio.py capturar-operacional "$HOME/Applications/.biblio-ocr"
+```
+
+O comando produz `backup-ambiente-operacional-<hash>.tar.gz` com marca
+verificada, separada das camadas gerenciadas antigas. Inclui artefatos
+pertencentes a pacotes do conda-forge, distribuições pip instaladas e o
+modelo OCR local declarado; exclui caches, bytecode, histórico de comandos
+e variáveis de ambiente do conda. Recusa origem desconhecida, caminhos
+externos e arquivo não atribuído a pacote/modelo autorizado; conferir a
+divergência em vez de copiar dados livres. Não inclui configurações de
+usuário, diários, acervo, credenciais ou conexões. O LaunchAgent existente
+replica o arquivo e a marca nos destinos privados, sem sobrescrever.
+
+Para incluir a captura do runtime no LaunchAgent existente, ativar uma vez:
+
+```sh
+PYTHONPYCACHEPREFIX=/private/tmp/biblio-pycache python3 -B scripts/ambiente_biblio.py ativar-operacional
+```
+
+O estado privado em `backups/ambiente/operacional-automatico.json` indica a
+origem fixa `~/Applications/.biblio-ocr`. A cada ciclo a rotina verifica
+um sinal de metadados do sistema de arquivos (modo, tamanho, mtime, ctime,
+inode e links, ignorando caches); quando há mudança, gera novo snapshot
+com SHA-256 e preserva os anteriores. Não relê todos os binários da origem
+a cada ciclo inalterado; o sincronizador continua validando a integridade
+dos snapshots e cópias. Um arquivo desconhecido ou ambiente em mutação
+impede a captura daquela revisão e deixa recibo pendente, sem descarte dos
+backups válidos. Conferir `backups/recibos/ambiente-operacional.json` e o
+recibo por arquivo. Alteração deliberada do runtime exige teste e captura
+explícita antes de homologar nova versão, ainda que o agente automatize
+as revisões subsequentes.
+
+Restauração em pasta nova:
+
+```sh
+PYTHONPYCACHEPREFIX=/private/tmp/biblio-pycache python3 -B scripts/ambiente_biblio.py restaurar CAMINHO_DO_BACKUP_OPERACIONAL CAMINHO_NOVO
+```
+
+Conferir o manifesto, arquitetura, versões e execução real de Python,
+dependências e ferramentas restauradas. Conda pode conter caminhos
+absolutos nos scripts ou binários; não confundir restauração byte a byte com
+instalador relocável em outro computador. Não sobrepor o ambiente ativo.
+O teste de restauração e o hash em ambos os destinos são necessários para
+considerar a proteção comprovada; preservar o ambiente de referência até
+homologar primeira instalação/atualização (ADR-002).
+
 ## Homologação isolada da Via Expressa
 
 Executar `scripts/HOMOLOGAR_VIA_EXPRESSA.command` no Terminal autorizado.
