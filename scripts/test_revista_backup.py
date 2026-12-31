@@ -25,6 +25,9 @@ class BackupTest(unittest.TestCase):
             (docs / "MOTOR_HOMOLOGADO.json").write_text('{"versao":"teste"}')
             (docs / "auditoria-privada.json").write_text('{}')
             (docs / b.CONTEXTO_NOME).write_text('contexto privado')
+            acervo = root / "backups" / b.ACERVO_VIA_EXPRESSA
+            acervo.mkdir(parents=True)
+            (acervo / "lote.zip").write_bytes(b"fichas privadas")
             with patch.object(b, "carregar_verificador") as carregar:
                 carregar.return_value.inventario.return_value = {}
                 carregar.return_value.manifesto_valido.return_value = True
@@ -33,6 +36,7 @@ class BackupTest(unittest.TestCase):
                 self.assertEqual(z.read("docs/MOTOR_HOMOLOGADO.json"), b'{"versao":"teste"}')
                 self.assertNotIn("docs/auditoria-privada.json", z.namelist())
                 self.assertNotIn("docs/" + b.CONTEXTO_NOME, z.namelist())
+                self.assertFalse(any(b.ACERVO_VIA_EXPRESSA in n for n in z.namelist()))
 
     def test_copia_verificada_e_idempotente(self):
         with tempfile.TemporaryDirectory() as td:
@@ -94,6 +98,46 @@ class BackupTest(unittest.TestCase):
             with patch("os.path.ismount", return_value=True):
                 self.assertTrue(b.sincronizar(p, d, k, k))
                 self.assertEqual(b.digest(a), b.digest(k / a.name))
+
+    def test_acervo_privado_marcado_retomada_e_conflito(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            acervo = p / b.ACERVO_VIA_EXPRESSA
+            acervo.mkdir()
+            a = acervo / "lote-exemplo.zip"
+            a.write_bytes(b"fichas privadas")
+            b.marca(a).write_text(f"{b.digest(a)}  {a.name}\n")
+            (acervo / "incompleto.zip").write_bytes(b"sem marcador")
+            d, k = p / "dropbox", p / "kingston"
+            d.mkdir(); k.mkdir()
+            with patch("os.path.ismount", return_value=False):
+                self.assertFalse(b.sincronizar(p, d, k, k))
+                self.assertFalse((k / b.ACERVO_VIA_EXPRESSA).exists())
+            with patch("os.path.ismount", return_value=True):
+                self.assertTrue(b.sincronizar(p, d, k, k))
+                for dest in (d, k):
+                    copia = dest / b.ACERVO_VIA_EXPRESSA / a.name
+                    self.assertEqual(b.digest(copia), b.digest(a))
+                    self.assertEqual(copia.stat().st_mode & 0o777, 0o600)
+                    self.assertFalse((copia.parent / "incompleto.zip").exists())
+                    self.assertFalse((dest / a.name).exists())
+                copia.write_bytes(b"divergente")
+                self.assertFalse(b.sincronizar(p, d, k, k))
+                self.assertEqual(copia.read_bytes(), b"divergente")
+
+    def test_acervo_recusa_link_para_outro_destino(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            acervo = p / b.ACERVO_VIA_EXPRESSA
+            acervo.mkdir()
+            a = acervo / "lote.zip"
+            a.write_bytes(b"privado")
+            b.marca(a).write_text(f"{b.digest(a)}  {a.name}\n")
+            destino, outro = p / "dest", p / "outro"
+            destino.mkdir(); outro.mkdir()
+            (destino / b.ACERVO_VIA_EXPRESSA).symlink_to(outro)
+            self.assertEqual(b.sincronizar_acervo(a, destino)["estado"], "pendente")
+            self.assertFalse((outro / a.name).exists())
 
 
 class AtivadorTest(unittest.TestCase):
