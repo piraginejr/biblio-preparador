@@ -293,6 +293,11 @@ def preparar(root, nome, mac, legado, main):
     for p in (root / "docs").glob("*.md"):
         if p.name != "REVISTA_CONTEXTO_E_CONTINUIDADE.md":
             incluir(p, p.relative_to(root))
+    # O canal estável possui um manifesto público, distinto de JSONs de
+    # auditoria/acervo em docs/. Não ampliar esta seleção por extensão.
+    manifesto_homologado = root / "docs" / "MOTOR_HOMOLOGADO.json"
+    if manifesto_homologado.is_file():
+        incluir(manifesto_homologado, manifesto_homologado.relative_to(root))
     for f in ("AGENTS.md", ".gitignore", "README.md", "versao-motor.json"):
         if (root / f).is_file():
             incluir(root / f, Path(f))

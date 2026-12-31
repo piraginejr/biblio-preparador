@@ -1,9 +1,11 @@
 """Testes da entrega sem tocar no Dropbox ou Kingston reais."""
+import json
 import plistlib
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +13,27 @@ import revista_backup as b
 
 
 class BackupTest(unittest.TestCase):
+    def test_entrega_inclui_manifesto_publico_sem_jsons_privados(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            engine = root / "dist/Biblio Preparador.app/Contents/Resources/pacote-base/99-FERRAMENTAS"
+            engine.mkdir(parents=True)
+            (root / "99-FERRAMENTAS").mkdir()
+            (engine / "versao-motor.json").write_text(json.dumps({"versao": "a" * 64, "arquivos": {}}))
+            docs = root / "docs"
+            docs.mkdir()
+            (docs / "MOTOR_HOMOLOGADO.json").write_text('{"versao":"teste"}')
+            (docs / "auditoria-privada.json").write_text('{}')
+            (docs / b.CONTEXTO_NOME).write_text('contexto privado')
+            with patch.object(b, "carregar_verificador") as carregar:
+                carregar.return_value.inventario.return_value = {}
+                carregar.return_value.manifesto_valido.return_value = True
+                b.preparar(root, "backup-motor-teste.zip", "a" * 40, "b" * 40, "c" * 40)
+            with zipfile.ZipFile(root / "backups/backup-motor-teste.zip") as z:
+                self.assertEqual(z.read("docs/MOTOR_HOMOLOGADO.json"), b'{"versao":"teste"}')
+                self.assertNotIn("docs/auditoria-privada.json", z.namelist())
+                self.assertNotIn("docs/" + b.CONTEXTO_NOME, z.namelist())
+
     def test_copia_verificada_e_idempotente(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
