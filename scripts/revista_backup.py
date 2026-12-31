@@ -24,6 +24,7 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 CONTEXTO_NOME = "REVISTA_CONTEXTO_E_CONTINUIDADE.md"
 CONTEXTO = ROOT / "docs" / CONTEXTO_NOME
+ACERVO_VIA_EXPRESSA = "acervo-via-expressa"
 
 
 def digest(path):
@@ -77,14 +78,14 @@ def copiar_verificado(src, dest, esperado, privado=False):
     return "copiado e verificado"
 
 
-def sincronizar_arquivo(archive, destino, volume=None):
+def sincronizar_arquivo(archive, destino, volume=None, privado=False):
     if volume is not None and (not volume.is_dir() or not os.path.ismount(volume)):
         return {"estado": "pendente", "motivo": "volume não montado"}
     if not destino.is_dir():
         return {"estado": "pendente", "motivo": "pasta de destino ausente"}
     try:
         sha = ler_marca(archive)
-        privado = archive.name.startswith("backup-ambiente-")
+        privado = privado or archive.name.startswith("backup-ambiente-")
         resultado = copiar_verificado(archive, destino / archive.name, sha, privado=privado)
         copiar_verificado(marca(archive), destino / marca(archive).name, digest(marca(archive)), privado=privado)
         return {"estado": "verificado", "sha256": sha, "resultado": resultado}
@@ -100,6 +101,21 @@ def pasta_privada(p):
     if not p.is_dir():
         raise ValueError("pasta de continuidade inválida")
     return p
+
+
+def sincronizar_acervo(archive, destino, volume=None):
+    """Replica somente snapshots privados marcados, fora das entregas técnicas."""
+    if volume is not None and (not volume.is_dir() or not os.path.ismount(volume)):
+        return {"estado": "pendente", "motivo": "volume não montado"}
+    if not destino.is_dir():
+        return {"estado": "pendente", "motivo": "pasta de destino ausente"}
+    try:
+        if archive.parent.is_symlink() or marca(archive).is_symlink():
+            raise ValueError("link simbólico no acervo privado")
+        pasta = pasta_privada(destino / ACERVO_VIA_EXPRESSA)
+        return sincronizar_arquivo(archive, pasta, volume, privado=True)
+    except (OSError, ValueError) as exc:
+        return {"estado": "pendente", "motivo": str(exc)}
 
 
 def gravar_recibo(recibos, nome, r):
@@ -199,7 +215,7 @@ def registrar_continuidade(backups, contexto, dropbox=None, kingston=None, volum
 
 
 def sincronizar(backups=BACKUPS, dropbox=DROPBOX, kingston=KINGSTON, volume=KINGSTON_VOLUME, contexto=None):
-    """Retentativa idempotente; inclui cópias privadas do ambiente gerenciado."""
+    """Retentativa idempotente; inclui ambiente gerenciado e acervo privado."""
     backups.mkdir(parents=True, exist_ok=True)
     recibos = backups / "recibos"
     recibos.mkdir(exist_ok=True)
@@ -216,13 +232,15 @@ def sincronizar(backups=BACKUPS, dropbox=DROPBOX, kingston=KINGSTON, volume=KING
                           {"estado": "pendente", "motivo": str(exc)})
     archives = list(backups.glob("backup-motor-*.zip"))
     archives.extend(backups.glob("backup-ambiente-*.tar.gz"))
-    for archive in sorted(archives):
+    privados = list((backups / ACERVO_VIA_EXPRESSA).glob("*.zip"))
+    for archive in sorted(archives + privados):
         if not marca(archive).is_file():
             continue
+        copiar = sincronizar_acervo if archive in privados else sincronizar_arquivo
         r = {
             "arquivo": archive.name,
-            "dropbox_pasta_local": sincronizar_arquivo(archive, dropbox),
-            "kingston": sincronizar_arquivo(archive, kingston, volume),
+            "dropbox_pasta_local": copiar(archive, dropbox),
+            "kingston": copiar(archive, kingston, volume),
         }
         r["dropbox_pasta_local"]["nuvem"] = "conferir sincronização/recibo do Dropbox separadamente"
         tudo &= all(r[d]["estado"] == "verificado" for d in ("dropbox_pasta_local", "kingston"))

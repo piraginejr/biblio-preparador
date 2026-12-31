@@ -80,3 +80,62 @@ alterações divergentes. Uma cópia técnica e o GitHub preservam o motor enqua
 isso. O projeto local reconstruído por cópias verificáveis não é um clone Git
 completo; criar/alinhar um checkout com rede e escrita autorizadas é uma etapa
 separada, sem sobrescrever acervo ou `.git` existente.
+
+## Cópia automática do documento de continuidade (30/12/2026)
+
+Autorização específica do responsável para replicar somente o documento integral
+`docs/REVISTA_CONTEXTO_E_CONTINUIDADE.md` em Dropbox e Kingston, separadamente
+dos ZIPs técnicos. O agente existente executa a mesma rotina a cada 300 segundos;
+não é necessário reinstalá-lo. A pasta `continuidade/` dentro de cada destino
+contém `REVISTA_CONTEXTO_E_CONTINUIDADE.md` (versão atual) e `historico/<sha256>.md`
+(revisões imutáveis). O checkout antigo e seu diretório docs permanecem intactos.
+O histórico local fica em `backups/continuidade/historico/`; tudo isso permanece
+fora do GitHub, da distribuição e dos ZIPs técnicos. A pasta de conversas não é
+copiada por essa rotina.
+
+A cada modificação significativa, salvar o contexto e registrar imediatamente
+a revisão local, antes de iniciar outra alteração:
+
+```sh
+PYTHONPYCACHEPREFIX=/private/tmp/biblio-pycache python3 -B scripts/revista_backup.py registrar-contexto
+launchctl kickstart gui/$(id -u)/br.org.pibcuritiba.revista.backup
+```
+
+A sincronização captura automaticamente o documento salvo que estiver disponível
+na execução seguinte, mesmo sem o acionamento manual. Para preservar também
+revisões intermediárias entre os intervalos, registrar cada revisão como acima.
+As revisões ficam pendentes localmente quando destinos estiverem indisponíveis;
+a rotina as replica quando voltarem. Só a cópia atual reconhecida e previamente
+arquivada pode ser substituída; alterações externas divergentes, links e
+históricos corrompidos são preservados e reportados. A origem ausente ou vazia
+não substitui nenhuma cópia. Conferir `backups/recibos/continuidade.json`, hashes
+dos destinos e confirmação independente da nuvem Dropbox. A geração de conteúdo
+continua sendo responsabilidade do desenvolvedor, não do serviço de cópia.
+
+## Backups privados da Via Expressa
+
+Snapshots verificados de fichas integrais, manifesto, validação e recibos de
+envio ficam em `backups/acervo-via-expressa/`, fora do Git e do pacote
+técnico. Após conferir a integridade de um ZIP imutável, registrar ao lado
+dele o marcador `.sha256` no mesmo formato dos ZIPs técnicos. O LaunchAgent
+existente replica somente ZIPs marcados para `acervo-via-expressa/` sob
+cada destino privado, com verificação de hash, permissão 0600 para novos
+arquivos e sem sobrescrever cópias divergentes. O disco desmontado não é
+substituído por uma pasta fictícia. O recibo por ZIP fica em
+`backups/recibos/`. A automação replica snapshots gerados; não captura
+automaticamente a ficha original nem implementa um banco multiusuário.
+
+## Homologação isolada da Via Expressa
+
+Executar `scripts/HOMOLOGAR_VIA_EXPRESSA.command` no Terminal autorizado.
+Compara motor, pacote e instalação, tenta usar Pillow/Requests do
+interpretador do launcher ou instala somente em ambiente virtual temporário
+se faltarem, copia o motor empacotado e executa os testes com HOME isolado
+e conexões Python bloqueadas. O relatório e log ficam em
+`backups/homologacao-via-expressa/execucao-*/`, sem acervo real. A integração
+com PDF de amostra requer Poppler instalado; ausência fica explicitamente
+registrada como teste ignorado, não como aprovação. Não há envio, OCR de
+produção, modificação da instalação ou substituição de bibliotecas do app.
+Só denominar homologação concluída após resultados efetivos e avaliação
+controlada de lote real. Caso rede ou dependências estejam indisponíveis,
+guardar log e resolver a pendência sem alterar o motor.
