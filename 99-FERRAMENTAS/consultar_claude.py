@@ -24,6 +24,10 @@ LIMITE_SEGUNDOS = 120
 LIMITE_GEMINI = 300
 COOLDOWN = 900
 COOLDOWN_COTA = 3600
+VALIDADE_LISTA_MODELOS = 21600
+# Prioridade operacional inicial (não é benchmark independente).
+FAMILIAS = ("claude-opus-", "gemini-4-neon-", "gemini-4-carbon-", "claude-sonnet-", "gemini-helium-", "gemini-4-hydrogen-")
+NIVEIS = {"xhigh": 0, "high": 1, "medium": 2, "low": 3}
 _suspenso_ate = 0
 TIPOS = ('livro', 'coletânea', 'opúsculo', 'documento', 'apostila', 'sermão',
          'artigo', 'revista', 'periódico', 'boletim', 'jornal', 'tese',
@@ -66,11 +70,85 @@ def binario():
     return None
 
 
+def prioridade_modelo(modelo):
+    # Só modelos diretos de famílias conhecidas para análise estruturada.
+    # Orquestradores e agentes de código podem mudar a fronteira de permissões.
+    for n, prefixo in enumerate(FAMILIAS):
+        if modelo.startswith(prefixo) and modelo.rsplit('-', 1)[-1] in NIVEIS:
+            return n, NIVEIS[modelo.rsplit('-', 1)[-1]], modelo
+    return None
+
+
+def interpretar_modelos(saida):
+    """Formato confirmado de agy models: identificador<TAB>nome."""
+    modelos = {}
+    for linha in saida.splitlines():
+        campos = linha.strip().split('\t', 1)
+        if len(campos) != 2:
+            continue
+        modelo, nome = campos
+        if re.fullmatch(r'[a-z0-9][a-z0-9.-]{1,100}', modelo) and nome.strip():
+            modelos[modelo] = nome.strip()[:150]
+    diretos = sorted((m for m in modelos if prioridade_modelo(m) is not None),
+                     key=prioridade_modelo)
+    return {'modelos': diretos, 'outros': sorted(set(modelos)-set(diretos)),
+            'nomes': {m: modelos[m] for m in diretos}}
+
+
+def lista_modelos(*, atualizar=False):
+    p = pasta_config() / 'modelos-disponiveis.json'
+    try:
+        anterior = json.loads(p.read_text())
+    except (OSError, ValueError):
+        anterior = {}
+    agora = time.time()
+    if (not atualizar or agora < anterior.get('proxima_consulta', 0)):
+        return anterior
+    cli = binario()
+    if not cli:
+        return anterior
+    try:
+        env = dict(os.environ)
+        for segredo in ('GEMINI_API_KEY','GOOGLE_API_KEY','ANTHROPIC_API_KEY','OPENAI_API_KEY'):
+            env.pop(segredo, None)
+        with tempfile.TemporaryDirectory(prefix='biblio-modelos-') as temp:
+            resposta = subprocess.run([cli, 'models'], cwd=temp, env=env,
+                                       capture_output=True, text=True, timeout=45, check=True,
+                                       stdin=subprocess.DEVNULL)
+        dados = interpretar_modelos(resposta.stdout)
+        if not dados['modelos']:
+            raise ValueError('Nenhum modelo direto identificado')
+        dados.update(verificado_em=agora, proxima_consulta=agora+VALIDADE_LISTA_MODELOS)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        dados = {**anterior, 'proxima_consulta': agora+COOLDOWN,
+                 'aviso': 'Lista não pôde ser atualizada; lista anterior foi preservada.'}
+    try:
+        _gravar(p, dados)
+    except OSError:
+        pass
+    return dados
+
+
+def configurar_cadeia(ativo):
+    if type(ativo) is not bool:
+        raise ValueError('cadeia_reserva deve ser verdadeiro ou falso')
+    cfg = configuracao()
+    cfg.update(cadeia_reserva=ativo, consentimento_cadeia_em=time.time())
+    _gravar(pasta_config()/'config.json', cfg)
+    return status()
+
+
 def status():
+    cfg = configuracao()
+    lista = lista_modelos() if cfg.get('cadeia_reserva') else {}
     return {'ativo': bool(configuracao().get('ativo')) and os.environ.get('BIBLIO_CLAUDE') != '0',
             'cli_disponivel': bool(binario()), 'modelo': MODELO,
             'gemini_reserva': bool(configuracao().get('gemini_reserva')),
             'modelo_reserva': MODELO_GEMINI,
+            'cadeia_reserva': bool(cfg.get('cadeia_reserva')),
+            'modelos_disponiveis': lista.get('modelos', []),
+            'modelos_nao_diretos': lista.get('outros', []),
+            'lista_modelos_verificada_em': lista.get('verificado_em'),
             'aviso': 'Páginas selecionadas são enviadas ao Claude e, se autorizado, ao Gemini pelo Antigravity; '
                      'consome os limites da conta conectada. Não envia o livro completo.'}
 
@@ -137,8 +215,20 @@ def _limpar_pausa(modelo):
 def selecionar_paginas(paginas):
     # Sempre ver capa/rosto, mas priorizar CIP/créditos também fora da página 1.
     numeros = {1, 2, 3}
-    numeros.update(x['pagina'] for x in provas.selecionar_paginas(paginas))
+    # A amostra pode conter as últimas páginas reais, com lacunas no meio.
+    # Priorizar créditos finais explícitos sem enviar páginas adicionais.
+    creditos = re.compile(r'\bcr[eé]ditos\b|ficha\s+catalog|\bCIP\b|copyright|cataloging.in.publication', re.I)
+    finais = [n for n in range(max(4, len(paginas)-3), len(paginas)+1)
+              if creditos.search(paginas[n-1] or "")]
+    if finais:
+        numeros.add(finais[-1])
+    for x in provas.selecionar_paginas(paginas):
+        if len(numeros) >= 7:
+            break
+        numeros.add(x['pagina'])
     saida, restante = [], 20000
+    # Limite por página preserva espaço também para créditos finais.
+    limite_pagina = min(4000, restante // max(1, len(numeros)))
     for n in sorted(numeros):
         if n > len(paginas) or restante <= 0:
             continue
@@ -146,7 +236,7 @@ def selecionar_paginas(paginas):
         cip = re.search(r'ficha\s+catalog|cataloging.in.publication|\bCIP\b', texto, re.I)
         if len(texto) > 4000 and cip and cip.start() > 3500:
             texto = texto[:1800] + '\n[...]\n' + texto[max(1800, cip.start()-100):cip.start()+2000]
-        texto = texto[:min(4000, restante)]
+        texto = texto[:min(limite_pagina, restante)]
         saida.append({'pagina': n, 'texto': texto})
         restante -= len(texto)
     return saida[:7]
@@ -289,6 +379,29 @@ def executar(cli, selecionadas, imagens, modelo=None, limite=None):
 
 
 def analisar(pdf, paginas, fontes=None, contexto=None, confirmador=None):
+    config = status()
+    if config.get('ativo') and config.get('cadeia_reserva'):
+        if contexto and (contexto.get('revisao_manual_aprovada') or contexto.get('id_remoto')):
+            return {'estado': 'preservado', 'motivo': 'decisão humana ou cadastro confirmado'}
+        lista = lista_modelos(atualizar=True)
+        modelos = lista.get('modelos') or [MODELO]
+        tentativas = []
+        resultado = {}
+        for modelo in modelos:
+            limite = LIMITE_GEMINI if modelo.startswith('gemini-') else LIMITE_SEGUNDOS
+            resultado = _analisar_modelo(pdf,paginas,fontes,contexto,confirmador,modelo,limite)
+            tentativas.append({'modelo': modelo, 'estado': resultado.get('estado'),
+                               'tipo_falha': resultado.get('tipo_falha'),
+                               'nova_consulta': resultado.get('nova_consulta', False),
+                               'motivo': resultado.get('motivo', '')})
+            if (resultado.get('estado') not in ('falha','indisponível')
+                    or resultado.get('tipo_falha') == 'autenticacao'
+                    or resultado.get('motivo') in ('Antigravity CLI não instalado', 'nenhuma página disponível')):
+                break
+            print('  Modelo indisponível; passando ao próximo modelo autorizado.', flush=True)
+        resultado['tentativas_modelos'] = tentativas
+        resultado['cadeia_reserva'] = True
+        return resultado
     primeiro=_analisar_modelo(pdf,paginas,fontes,contexto,confirmador,MODELO,LIMITE_SEGUNDOS)
     if (status().get('gemini_reserva') and status().get('ativo')
             and primeiro.get('estado') in ('falha','indisponível')
@@ -306,6 +419,7 @@ def _analisar_modelo(pdf, paginas, fontes, contexto, confirmador, modelo, limite
     provedor='Gemini' if modelo.startswith('gemini-') else 'Claude'
     inicio_analise = time.monotonic()
     contexto = contexto or {}
+    chamada_real = False
     if contexto.get('revisao_manual_aprovada') or contexto.get('id_remoto'):
         return {'estado': 'preservado', 'motivo': 'decisão humana ou cadastro confirmado'}
     if not status()['ativo']:
@@ -361,6 +475,7 @@ def _analisar_modelo(pdf, paginas, fontes, contexto, confirmador, modelo, limite
             print(f'  {provedor}: conferindo {len(selecionadas)} páginas; '
                   f'{sum(bool(p["imagem"]) for p in imagens)} imagens; modelo {modelo}', flush=True)
             try:
+                chamada_real = True
                 resposta = executar(cli, selecionadas, imagens,modelo=modelo,limite=limite)
             except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
                 tipo=getattr(exc,'tipo','tempo' if isinstance(exc,TimeoutError) else 'resposta_invalida')
@@ -399,7 +514,7 @@ def _analisar_modelo(pdf, paginas, fontes, contexto, confirmador, modelo, limite
                          'externo. Inferências ficam em revisão; os validadores finais continuam ativos.'}
     except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
         return {'estado': 'falha', 'motivo': str(exc)[:400], 'tipo_falha':getattr(exc,'tipo','resposta_invalida'),
-                'modelo':modelo,'provedor':provedor}
+                'modelo':modelo,'provedor':provedor,'nova_consulta':chamada_real}
 
 
 def conferir_fonte_primaria(resposta, paginas, contexto=None):
@@ -647,9 +762,12 @@ if __name__ == '__main__':
     grupo.add_argument('--desativar', action='store_true')
     parser.add_argument('--gemini-reserva', choices=('ativar', 'desativar'),
                         help='configura a reserva sem alterar a ativação do Claude')
+    parser.add_argument('--cadeia-reserva', choices=('ativar', 'desativar'))
     args = parser.parse_args()
     if args.ativar or args.desativar:
         configurar(args.ativar)
     if args.gemini_reserva:
         configurar_reserva(args.gemini_reserva == 'ativar')
+    if args.cadeia_reserva:
+        configurar_cadeia(args.cadeia_reserva == 'ativar')
     print(json.dumps(status(), ensure_ascii=False, indent=2))

@@ -17,6 +17,8 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+from datetime import datetime, timedelta
 import tempfile
 import urllib.parse
 import urllib.request
@@ -39,7 +41,17 @@ VERSAO_MOTOR = hashlib.sha256(b''.join(
      'enviar-livro-api.py', 'consultar_apple.py', 'piloto-apple-bibliografia.swift',
      'revisao-visual.py', 'validacao_bibliografica.py', 'consultar_claude.py',
      'biblio_app_service.py', 'via_expressa.py', 'via_expressa_envio.py',
-     'via_expressa_limpeza.py'))).hexdigest()[:16]
+     'via_expressa_limpeza.py', 'app-versao.json'))).hexdigest()[:16]
+VERSAO_APP = json.loads((_BASE_MOTOR / "app-versao.json").read_text(encoding="utf-8"))["versao_app"]
+if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-.]?[a-zA-Z0-9]+)*", VERSAO_APP):
+    raise ValueError("Versão do aplicativo inválida")
+
+
+def html_atual():
+    # A identificação é a da sessão do servidor, não a de arquivos
+    # atualizados no disco enquanto uma instância antiga continua aberta.
+    return (HTML.replace("__BIBLIO_VERSAO_APP__", VERSAO_APP)
+                .replace("__BIBLIO_VERSAO_MOTOR__", VERSAO_MOTOR))
 
 
 HTML = r"""<!doctype html>
@@ -47,7 +59,7 @@ HTML = r"""<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Biblio Preparador</title>
+  <title>Biblio Preparador v__BIBLIO_VERSAO_APP__</title>
   <style>
     :root {
       color-scheme: light;
@@ -59,9 +71,12 @@ HTML = r"""<!doctype html>
     * { box-sizing: border-box; }
     body { margin:0; background:var(--bg); color:var(--text); }
     .app { min-height:100vh; display:grid; grid-template-rows:auto 1fr; }
-    header { background:var(--green); color:white; padding:16px 24px; display:flex; align-items:center; justify-content:space-between; gap:18px; }
+    header { position:sticky; top:0; z-index:20; flex-wrap:wrap; background:var(--green); color:white; padding:16px 24px; display:flex; align-items:center; justify-content:space-between; gap:18px; }
     header h1 { margin:0; font-size:22px; }
     header small { opacity:.8; display:block; margin-top:2px; }
+    .versao-app { display:inline-block; margin-left:10px; padding:3px 9px; border-radius:8px;
+      background:#f4e1bd; color:#203e2d; font-size:15px; font-weight:800; white-space:nowrap; }
+    #versaoMotor { opacity:1; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; }
     .flow { display:grid; grid-template-columns:repeat(5, 1fr); border-bottom:1px solid var(--line); background:#fff7ea; }
     .tab { border:0; background:transparent; padding:12px 10px; color:var(--text); border-right:1px solid var(--line); cursor:pointer; }
     .tab strong { display:block; font-size:16px; }
@@ -85,6 +100,13 @@ HTML = r"""<!doctype html>
     .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin:16px 0; }
     .stat { background:#fffdf8; border:1px solid var(--line); border-radius:16px; padding:12px; }
     .stat b { display:block; color:var(--green); font-size:26px; }
+    .lote-stats { grid-template-columns:repeat(auto-fit,minmax(132px,1fr)); }
+    .lote-contexto { border-left:4px solid var(--green2); padding:8px 12px; background:#fffdf8; margin:10px 0; }
+    #clienteAntigo { position:sticky; top:0; z-index:25; padding:12px 20px; background:#8a1f1f; color:white; }
+    #clienteAntigo button { background:white; color:#8a1f1f; margin-left:8px; }
+    .evidencia-campo { margin:8px 0; padding-left:10px; border-left:2px solid var(--line); }
+    .evidencia-campo p { margin:4px 0; overflow-wrap:anywhere; }
+
     .stat span { color:var(--muted); font-size:12px; }
     .progress-card { background:#fffdf8; border:1px solid var(--line); border-radius:18px; padding:14px; }
     .bar { height:10px; background:#eadcc8; border-radius:99px; overflow:hidden; margin:10px 0; }
@@ -116,8 +138,14 @@ HTML = r"""<!doctype html>
 </head>
 <body>
 <div class="app">
+  <div id="clienteAntigo" role="alert" hidden>
+    O motor foi atualizado. Esta janela não pode executar ações com a versão antiga.
+    <button id="recarregarCliente" onclick="location.reload()">Recarregar janela</button>
+  </div>
   <header>
-    <div><h1>Biblio Preparador</h1><small id="biblioteca">carregando biblioteca…</small></div>
+    <div><h1>Biblio Preparador <span class="versao-app">v__BIBLIO_VERSAO_APP__</span></h1>
+      <small id="versaoMotor">Motor ativo: __BIBLIO_VERSAO_MOTOR__</small>
+      <small id="biblioteca">carregando biblioteca…</small></div>
     <button class="secondary" onclick="carregarStatus()">atualizar estado</button>
   </header>
   <nav class="flow">
@@ -166,14 +194,16 @@ HTML = r"""<!doctype html>
         <div class="panel">
           <h2>Preparar lote</h2>
           <details><summary>IA — leitura assistida dos pendentes</summary>
-            <p>Páginas selecionadas (capa, rosto e créditos) serão enviadas ao Claude Opus 5.5 pelo Antigravity.
+            <p>Páginas selecionadas (capa, rosto e créditos) serão analisadas pelos modelos autorizados do Antigravity.
             Usa os limites da conta conectada; não envia o livro completo nem substitui sua revisão.</p>
             <p id="claudeEstado">consultando configuração…</p>
             <div class="actions"><button class="secondary" onclick="configurarClaude(true)">ativar Claude</button>
               <button class="secondary" onclick="configurarClaude(false)">desativar Claude</button>
               <button class="secondary" onclick="configurarGemini(true)">ativar Gemini de reserva</button>
-              <button class="secondary" onclick="configurarGemini(false)">desativar Gemini de reserva</button></div>
-            <p>Com a reserva ativada, o Gemini assume quando o Claude estiver indisponível.
+              <button class="secondary" onclick="configurarGemini(false)">desativar Gemini de reserva</button>
+              <button class="secondary" onclick="configurarCadeia(true)">ativar sequência de modelos</button>
+              <button class="secondary" onclick="configurarCadeia(false)">desativar sequência</button></div>
+            <p>Na sequência, os modelos diretos disponíveis são consultados do mais capaz ao mais leve; para ao receber resposta válida e preserva os limites e as provas. A lista é atualizada no processamento.
               Respostas anteriores são reaproveitadas. Não repete OCR e não altera decisões manuais.</p>
           </details>
           <p>Este botão executa o equivalente ao ciclo completo do menu antigo, com OCR, preparo, conciliação, filas e resumo.</p>
@@ -208,20 +238,33 @@ HTML = r"""<!doctype html>
         <div class="actions" style="margin-top:10px">
           <label for="expressaLote">Lote</label>
           <select id="expressaLote" onchange="estadoExpressa(this.value)" style="flex:1"></select>
-          <button id="expressaValidar" onclick="iniciarExpressa('validar')" disabled>validar lote</button>
+          <button id="expressaProcessar" onclick="confirmarCicloExpressa()" disabled>processar lote automaticamente</button>
+          <button id="expressaValidar" class="secondary" onclick="iniciarExpressa('validar')" disabled>só validar</button>
+          <label for="expressaEscopo">Envio</label>
+          <select id="expressaEscopo" onchange="atualizarBotoesExpressa()">
+            <option value="nenhum">Só preparar (sem cadastro)</option>
+            <option value="documentos">Só outros documentos</option>
+            <option value="livros">Só livros</option>
+            <option value="todos">Todos os tipos aptos</option>
+          </select>
           <button id="expressaEnviar" class="warn" onclick="confirmarExpressa()" disabled>enviar aptos</button>
           <a id="expressaRelatorio" hidden>relatório</a>
           <a id="expressaEnvio" hidden>resultados de envio</a>
           <a id="expressaRelatorioIA" hidden>evidências da IA</a>
         </div>
+        <p id="expressaModo" class="lote-contexto">Modo selecionado: só preparar, sem cadastro.</p>
+        <div id="expressaCartoes" class="stats lote-stats" hidden></div>
+        <p id="expressaUltimoCiclo" class="lote-contexto" hidden></p>
+        <p id="expressaIAResumo" class="muted" hidden></p>
         <p id="expressaResumo" role="status" class="muted">Selecione um lote preparado para validar.</p>
+        <details id="expressaDetalhesTipos" hidden><summary>Contagem por tipo e conferência na API</summary><p id="expressaTipos"></p></details>
         <p id="expressaSemManifesto" class="muted" hidden></p>
         <div class="actions">
           <button id="expressaRever" class="secondary" onclick="confirmarRevisaoExpressa()" hidden>reavaliar correspondências</button>
           <button id="expressaIALote" class="secondary" onclick="confirmarIALote()" hidden>analisar pendências com IA</button>
         </div>
         <details id="expressaPendencias" hidden>
-          <summary>Pendências por livro</summary>
+          <summary>Pendências por material</summary>
           <div id="expressaPendenciasLista"></div>
         </details>
         <details>
@@ -246,11 +289,17 @@ HTML = r"""<!doctype html>
           <label for="catalogoBackup">Pasta de backup do Catálogo</label>
           <input id="catalogoBackup" type="text" style="width:100%" placeholder="remoto:caminho/Catalogo ou pasta local">
           <div class="actions">
-            <button class="secondary" onclick="iniciarLimpezaBackup('limpeza_previa')">simular limpeza</button>
+            <button class="secondary" onclick="iniciarLimpezaBackup('limpeza_previa')">simular limpeza local</button>
+            <button class="secondary" onclick="conferirLimpezaLote()">conferir cópias do lote no Drive</button>
+            <button class="secondary" onclick="conferirLimpezaLote(true)">ativar varredura incremental dos lotes</button>
+            <button class="secondary" onclick="desativarVarredura()">pausar varredura automática</button>
+            <button id="limpezaDriveExecutar" class="danger" onclick="confirmarLimpezaDrive()" disabled>limpar lote no Drive</button>
             <button id="limpezaBackupExecutar" class="danger" onclick="confirmarLimpeza()" disabled>mover para a Lixeira</button>
             <a href="/api/via-expressa?relatorio=limpeza" id="limpezaBackupRelatorio" hidden>prévia detalhada</a>
           </div>
           <p id="limpezaBackupResumo" class="muted" role="status"></p>
+          <p id="limpezaLoteResumo" class="muted" role="status">A conferência do Drive não move arquivos do manifesto.</p>
+          <a id="limpezaLoteRelatorio" hidden>relatório de cópias do lote</a>
         </div>
         <div class="panel">
           <h2>Progresso do envio</h2>
@@ -316,7 +365,19 @@ HTML = r"""<!doctype html>
 </div>
 
 <script>
+const clienteMotor = '__BIBLIO_VERSAO_MOTOR__';
+let clienteAntigo = false;
+function bloquearCliente(){
+  clienteAntigo = true;
+  $('clienteAntigo').hidden = false;
+  document.querySelectorAll('button, input, select').forEach(e => {
+    if(e.id !== 'recarregarCliente') e.disabled = true;
+  });
+}
 let jobAtual = null;
+let jobOcupado = false;
+let consultandoJob = false;
+let assinaturaJob = '';
 let telaAtual = 'entrada';
 const telasJob = {preparar:['jobNome','jobEtapa','jobLog','jobBar'], enviar:['jobNomeEnvio','jobEtapaEnvio','jobLogEnvio','jobBarEnvio'], revisar:['jobNome','jobEtapa','jobLogRevisao','jobBar']};
 
@@ -332,8 +393,15 @@ function mostrar(id){
   if(id === 'revisar') carregarStatus();
 }
 async function api(path, body){
-  const opt = body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {};
+  if(body && clienteAntigo) throw new Error('Recarregue esta janela antes de executar ações.');
+  const opt = body ? {method:'POST', headers:{'Content-Type':'application/json',
+      'X-Biblio-Motor':clienteMotor}, body:JSON.stringify(body), cache:'no-store'} : {cache:'no-store'};
   const r = await fetch(path, opt);
+  const motor = r.headers.get('X-Biblio-Motor');
+  if(motor && motor !== clienteMotor){
+    bloquearCliente();
+    throw new Error('Motor alterado; recarregue a janela.');
+  }
   if(!r.ok) {
     const erro = await r.text();
     let motivo;
@@ -356,6 +424,8 @@ async function carregarStatus(){
   const ia = await api('/api/claude');
   $('claudeEstado').textContent = `${ia.ativo ? 'Ativo' : 'Desativado'} — ${ia.modelo}. ` +
     `Gemini de reserva: ${ia.gemini_reserva ? 'ativado' : 'desativado'}. ` +
+    `Sequência: ${ia.cadeia_reserva ? 'ativada' : 'desativada'}. ` +
+    (ia.cadeia_reserva ? (ia.modelos_disponiveis?.join(' → ') || 'Lista será consultada no próximo processamento.') + ' ' : '') +
     (ia.cli_disponivel ? 'Antigravity CLI localizado.' : 'Instale o CLI oficial agy e conecte sua conta.');
 }
 async function configurarClaude(ativo){
@@ -370,6 +440,12 @@ async function configurarGemini(ativo){
     await carregarStatus();
   } catch(e) { alert('Não foi possível configurar a reserva: ' + e.message); }
 }
+async function configurarCadeia(ativo){
+  try {
+    await api('/api/claude', {cadeia_reserva:ativo});
+    await carregarStatus();
+  } catch(e) { alert('Não foi possível configurar a sequência: ' + e.message); }
+}
 async function acao(nome){
   const data = await api('/api/action', {action:nome});
   if(data.message) alert(data.message);
@@ -382,7 +458,9 @@ async function consultarAcervo(){
   arquivos.forEach(f => form.append('files', f, f.webkitRelativePath || f.name));
   $('consultaMsg').textContent = 'Lendo seleção local…';
   try {
-    const resp = await fetch('/api/consultar-acervo', {method:'POST', body:form});
+    if(clienteAntigo) throw new Error('Recarregue a janela.');
+    const resp = await fetch('/api/consultar-acervo', {method:'POST', headers:{'X-Biblio-Motor':clienteMotor}, body:form});
+    if(resp.headers.get('X-Biblio-Motor') && resp.headers.get('X-Biblio-Motor') !== clienteMotor){ bloquearCliente(); return; }
     const out = await resp.json();
     if (!resp.ok) throw new Error(out.erro || 'Falha na consulta');
     jobAtual = out.job_id;
@@ -425,11 +503,9 @@ async function configurarExpressa(){
   try {
     const dados = await api('/api/via-expressa');
     renderizarLimpezaBackup(dados.limpeza || {}, dados.catalogo);
+    renderizarLimpezaLote(dados.limpeza_lote || {});
     if (!$('expressaBase').value) $('expressaBase').value = dados.base || '';
-    if (dados.job_id && !jobAtual) {
-      jobAtual = dados.job_id;
-      atualizarJob();
-    }
+    atualizarJob();
     if (dados.ultima && !loteExpressa) loteExpressa = dados.ultima;
     if (dados.base && !$('expressaLote').options.length) await listarExpressa();
   } catch(e) { $('expressaResumo').textContent = e.message; }
@@ -453,7 +529,8 @@ async function listarExpressa(){
 async function estadoExpressa(origem){
   loteExpressa = origem;
   resumoExpressa = {};
-  $('expressaValidar').disabled = !origem;
+  $('expressaValidar').disabled = !origem || jobOcupado;
+  $('expressaProcessar').disabled = !origem || jobOcupado;
   $('expressaEnviar').disabled = true;
   $('expressaRelatorio').hidden = true;
   $('expressaEnvio').hidden = true;
@@ -461,6 +538,10 @@ async function estadoExpressa(origem){
   $('expressaRever').hidden = true;
   $('expressaIALote').hidden = true;
   $('expressaPendencias').hidden = true;
+  $('expressaCartoes').hidden = true;
+  $('expressaUltimoCiclo').hidden = true;
+  $('expressaIAResumo').hidden = true;
+  $('expressaDetalhesTipos').hidden = true;
   if (!origem) {
     $('expressaResumo').textContent = 'Selecione um lote preparado para validar.';
     return;
@@ -469,6 +550,8 @@ async function estadoExpressa(origem){
     const consulta = '?origem=' + encodeURIComponent(origem);
     const dados = await api('/api/via-expressa' + consulta);
     if (origem !== loteExpressa) return;
+    renderizarLimpezaBackup(dados.limpeza || {}, dados.catalogo);
+    renderizarLimpezaLote(dados.limpeza_lote || {});
     resumoExpressa = dados.estado || {};
     const d = resumoExpressa;
     if (!d.relatorio) {
@@ -477,25 +560,96 @@ async function estadoExpressa(origem){
     }
     const t = d.andamento || {};
     const totalEnvio = Object.values(d.enviados || {}).reduce((a,b)=>a+b,0);
-    $('expressaResumo').textContent =
-      `Revisão ${d.revisao || 'sem data'}. ${t.cadastrado || 0} confirmados, ${d.pendentes} livros e ${d.materiais_pendentes || 0} outros materiais por enviar, ` +
-      `${d.correspondencias} correspondências, ${t.revisar || 0} em revisão e ${t.outro_tipo || 0} de outros tipos. ` +
-      (d.motivo_bloqueio || (d.ultimo_erro ? `Última interrupção em ${d.ultimo_erro.tombo}: ${d.ultimo_erro.motivo}` : ''));
-    if (d.aprovados_ia) $('expressaResumo').textContent += ` ${d.aprovados_ia} aprovações por evidência verificável.`;
+    renderizarResumoLote(d);
     $('expressaRelatorioIA').href = '/api/via-expressa' + consulta + '&relatorio=ia';
     $('expressaRelatorioIA').hidden = !d.relatorio_ia;
     $('expressaRever').hidden = !d.correspondencias;
-    $('expressaRever').disabled = !!d.motivo_bloqueio;
-    $('expressaIALote').hidden = !d.pendencias.some(i => i.estado === 'revisar' && !i.ia);
-    $('expressaIALote').disabled = false;
+    $('expressaRever').disabled = jobOcupado || !!d.motivo_bloqueio;
+    $('expressaIALote').hidden = !(d.pendencias || []).some(i => i.ia_elegivel && i.ia_status?.elegivel_agora);
+    $('expressaIALote').disabled = jobOcupado || !!d.motivo_bloqueio;
     renderizarPendenciasExpressa(d.pendencias || [], origem, d.sha);
     $('expressaRelatorio').href = '/api/via-expressa' + consulta + '&relatorio=validacao';
     $('expressaRelatorio').hidden = false;
     $('expressaEnvio').href = '/api/via-expressa' + consulta + '&relatorio=envio';
     $('expressaEnvio').hidden = !totalEnvio && !d.ultimo_erro;
     $('expressaEnviar').textContent = totalEnvio || d.ultimo_erro ? 'retomar envio' : 'enviar aptos';
-    $('expressaEnviar').disabled = !(d.pendentes || d.materiais_pendentes) || !!d.motivo_bloqueio;
+    atualizarBotoesExpressa();
   } catch(e) { $('expressaResumo').textContent = e.message; }
+}
+const nomesEscopo = {nenhum:'Só preparar (sem cadastro)', documentos:'Só outros documentos',
+  livros:'Só livros', todos:'Todos os tipos aptos'};
+function renderizarResumoLote(d){
+  const t = d.andamento || {};
+  const total = d.total_materiais ?? Object.values(t).reduce((a,b)=>a+b,0);
+  const confirmados = t.cadastrado || 0;
+  const aptosLivros = d.pendentes || 0, aptosMateriais = d.materiais_pendentes || 0;
+  const cards = $('expressaCartoes');
+  cards.replaceChildren();
+  for(const [nome,n] of [['Total do lote',total], ['Confirmados no catálogo',confirmados],
+      ['Livros aptos',aptosLivros], ['Outros materiais aptos',aptosMateriais],
+      ['Correspondências',t.correspondencia || 0], ['Revisão bibliográfica',t.revisar || 0],
+      ['Outros sem rota/pendência',t.outro_tipo || 0]]){
+    const box=document.createElement('div'); box.className='stat';
+    const b=document.createElement('b'); b.textContent=String(n);
+    const span=document.createElement('span'); span.textContent=nome;
+    box.append(b,span); cards.append(box);
+  }
+  cards.hidden=false;
+  const excecoes = Math.max(0,total-confirmados-aptosLivros-aptosMateriais);
+  $('expressaResumo').textContent = d.motivo_bloqueio ||
+    (excecoes || aptosLivros || aptosMateriais
+      ? `Lote não concluído: ${aptosLivros+aptosMateriais} aptos para envio e ${excecoes} exceções. Nenhum dos confirmados será reenviado.`
+      : 'Todos os materiais desta revisão foram confirmados no catálogo.');
+  if(d.ultimo_erro) $('expressaResumo').textContent += ' Última interrupção registrada; confira o diário.';
+  const ultimo=d.ultimo_ciclo || {};
+  $('expressaUltimoCiclo').hidden=!ultimo.estado;
+  $('expressaUltimoCiclo').textContent=ultimo.estado ? `Último ciclo registrado: ${nomesEscopo[ultimo.escopo] || ultimo.escopo}; ${ultimo.novos_cadastros || 0} novos cadastros. Conclusão do ciclo não equivale à conclusão do lote.` : '';
+  const ia=d.ia_resumo || {};
+  $('expressaIAResumo').hidden=!Object.values(ia).some(Boolean);
+  const espera=(ia.aguardar || 0)+(ia.retentar || 0), bloqueios=(ia.bloqueada || 0)+(ia.limite || 0);
+  $('expressaIAResumo').textContent=`IA: ${ia.nova || 0} sem análise; ${ia.analisada || 0} analisadas ainda pendentes; ${espera} aguardando retentativa; ${bloqueios} bloqueadas/limite.`+
+    (espera && d.retentativas_automaticas?.estado==='aguardando' ? ' Retentativas agendadas quando o motor estiver ocioso; sem cadastro em segundo plano.' : '');
+  const partes=Object.entries(d.por_tipo || {}).map(([tipo,n])=>
+    `${tipo}: ${n.cadastrado || 0} confirmados, ${(n.apto || 0)+(n.apto_material || 0)} aptos, ${(n.revisar || 0)+(n.outro_tipo || 0)} em revisão/encaminhamento, ${n.correspondencia || 0} correspondências`);
+  const c=d.conferencias_tipo || {};
+  $('expressaTipos').textContent=partes.join('; ')+`. Tipos verificados na API: ${c.confirmado || 0}; divergentes: ${c.divergente || 0}; consulta pendente: ${c.pendente || 0}.`;
+  $('expressaDetalhesTipos').hidden=false;
+}
+function textoEvidencia(valor){
+  if(valor===null || valor===undefined) return '';
+  if(typeof valor==='object') return JSON.stringify(valor);
+  return String(valor);
+}
+function renderizarEvidenciaIA(i){
+  const a=i.ia || {}, policy=i.ia_status || {};
+  const prova=document.createElement('details');
+  const sum=document.createElement('summary');
+  sum.textContent='Resultado da análise · '+(a.estado || 'registrado');
+  prova.append(sum);
+  const linha=document.createElement('p');
+  linha.textContent=[a.provedor,a.motivo,a.motivo_aprovacao,a.erro_conferencia].filter(Boolean).join(' · ');
+  prova.append(linha);
+  if(policy.estado==='aguardar' && policy.proxima_em){
+    const e=document.createElement('p'); e.textContent='Retentativa a partir de '+new Date(policy.proxima_em*1000).toLocaleString('pt-BR'); prova.append(e);
+  }
+  for(const [campo,s] of Object.entries(a.fonte_primaria?.campos || {})){
+    const item=document.createElement('div'); item.className='evidencia-campo';
+    const h=document.createElement('b'); h.textContent=campo+': '+textoEvidencia(s.valor); item.append(h);
+    for(const ev of (s.evidencias || [])){
+      const e=document.createElement('p'); e.textContent='Página '+(ev.pagina || 'não indicada')+': '+textoEvidencia(ev.trecho);item.append(e);
+    }
+    prova.append(item);
+  }
+  for(const s of (a.sugestoes || [])){
+    const item=document.createElement('div'); item.className='evidencia-campo';
+    const h=document.createElement('b'); h.textContent=(s.campo || 'Sugestão')+': '+textoEvidencia(s.valor);item.append(h);
+    if(s.estado || s.motivo){const e=document.createElement('p');e.textContent=[s.estado,s.motivo].filter(Boolean).join(' · ');item.append(e);}
+    for(const ev of (s.evidencias || [])){ const e=document.createElement('p');e.textContent='Página '+(ev.pagina || 'não indicada')+': '+textoEvidencia(ev.trecho);item.append(e); }
+    prova.append(item);
+  }
+  if(a.observacoes){const o=document.createElement('p');o.textContent=textoEvidencia(a.observacoes);prova.append(o);}
+  const aviso=document.createElement('p'); aviso.textContent='A evidência integral e o histórico permanecem disponíveis no relatório de IA.';prova.append(aviso);
+  return prova;
 }
 function renderizarPendenciasExpressa(itens, origem, sha){
   const lista = $('expressaPendenciasLista');
@@ -508,7 +662,7 @@ function renderizarPendenciasExpressa(itens, origem, sha){
     const titulo = document.createElement('b');
     titulo.textContent = `${i.tombo || ''} · ${i.titulo || 'Sem título'}`;
     const texto = document.createElement('p');
-    texto.textContent = [nomes[i.estado], i.motivo, i.destino, i.proximo_passo].filter(Boolean).join(' · ');
+    texto.textContent = [nomes[i.estado], i.tipo, i.motivo, i.motivo_encaminhamento, i.destino, i.proximo_passo].filter(Boolean).join(' · ');
     linha.append(titulo, texto);
     if(i.estado === 'correspondencia'){
       if (i.id && Number.isSafeInteger(Number(i.id))){
@@ -537,7 +691,7 @@ function renderizarPendenciasExpressa(itens, origem, sha){
         iniciarExpressa('vincular', origem, sha, {tombo:i.tombo, id_remoto:id.value.trim(), motivo:motivo.value.trim()});
       };
       linha.append(id, motivo, botao);
-    } else if(i.estado === 'revisar' && i.tombo){
+    } else if(i.ia_elegivel && i.tombo){
       const botao = document.createElement('button');
       botao.className = 'secondary';
       botao.textContent = 'analisar com IA';
@@ -547,17 +701,8 @@ function renderizarPendenciasExpressa(itens, origem, sha){
         confirmarTexto:'Analisar com IA',
         acao:()=>iniciarExpressa('ia', origem, sha, {tombo:i.tombo})
       });
-      linha.append(botao);
-      if (i.ia){
-        const prova = document.createElement('details');
-        const resumo = document.createElement('summary');
-        resumo.textContent = 'Resultado da análise';
-        const resultado = document.createElement('pre');
-        resultado.style.whiteSpace = 'pre-wrap';
-        resultado.textContent = JSON.stringify(i.ia, null, 2);
-        prova.append(resumo, resultado);
-        linha.append(prova);
-      }
+      if (!i.ia || i.ia_status?.elegivel_agora) linha.append(botao);
+      if (i.ia) linha.append(renderizarEvidenciaIA(i));
     }
     lista.append(linha);
   }
@@ -567,7 +712,7 @@ function confirmarIALote(){
   const origem = loteExpressa;
   abrirModal({
     titulo:'Analisar todas as pendências bibliográficas?',
-    texto:'O provedor de IA configurado vai receber apenas páginas selecionadas de cada PDF. O resultado com evidências fica no painel.',
+    texto:'O provedor de IA configurado vai receber apenas páginas selecionadas. Falhas transitórias poderão ser retomadas automaticamente, de forma limitada, quando o motor estiver ocioso; nenhum cadastro será feito.',
     confirmarTexto:'Analisar pendências',
     acao:()=>iniciarExpressa('ia_lote', origem, sha)
   });
@@ -591,21 +736,56 @@ async function guardarChaveExpressa(){
     $('expressaChaveEstado').textContent = 'Chave guardada no Chaves do macOS.';
   } catch(e) { $('expressaChaveEstado').textContent = e.message; }
 }
+function atualizarBotoesExpressa(){
+  if(clienteAntigo) return;
+  const d = resumoExpressa;
+  const escopo = $('expressaEscopo').value;
+  const quantidade = escopo === 'documentos' ? d.materiais_pendentes :
+      escopo === 'livros' ? d.pendentes :
+      escopo === 'todos' ? (d.pendentes || 0) + (d.materiais_pendentes || 0) : 0;
+  $('expressaModo').textContent = 'Modo selecionado: ' + nomesEscopo[escopo] + (escopo==='nenhum' ? '. Nenhum cadastro será realizado.' : '. Cadastro somente de materiais aptos; requer confirmação.');
+  $('expressaProcessar').textContent = escopo==='nenhum' ? 'Processar lote sem enviar' : 'Processar e enviar · ' + nomesEscopo[escopo];
+  $('expressaProcessar').disabled = jobOcupado || !loteExpressa;
+  $('expressaValidar').disabled = jobOcupado || !loteExpressa;
+  $('expressaEnviar').disabled = jobOcupado || !quantidade || !!d.motivo_bloqueio;
+  $('expressaRever').disabled = jobOcupado || !!d.motivo_bloqueio;
+  $('expressaIALote').disabled = jobOcupado || !!d.motivo_bloqueio;
+}
+function confirmarCicloExpressa(){
+  const origem = loteExpressa;
+  const seletor = $('expressaEscopo');
+  const escopo = seletor.value;
+  const descricao = seletor.selectedOptions[0].textContent;
+  abrirModal({
+    titulo:'Processar lote completo?',
+    texto: `${origem.split('/').pop()} · ${descricao}. Validar, analisar as pendências e conferir as evidências. Autoriza retentativas limitadas da IA em segundo plano, sem novos cadastros fora deste ciclo.`,
+    alerta: escopo === 'nenhum' ? 'Não cadastra nenhum material.' :
+      'Autoriza cadastro real apenas dos itens aptos no escopo escolhido. Correspondências ambíguas, confirmados e pendências não resolvidas ficam preservados.',
+    confirmarTexto: escopo === 'nenhum' ? 'Processar sem enviar' : 'Processar e enviar aptos',
+    acao:()=>iniciarExpressa('processar', origem, undefined, {escopo})
+  });
+}
 function confirmarExpressa(){
   const {lote, revisao, pendentes, materiais_pendentes, sha} = resumoExpressa;
   const origem = loteExpressa;
+  const escopo = $('expressaEscopo').value;
+  if (escopo === 'nenhum') return;
+  const livros = escopo === 'documentos' ? 0 : pendentes;
+  const materiais = escopo === 'livros' ? 0 : materiais_pendentes;
   abrirModal({
     titulo: 'Cadastrar materiais no Biblio?',
-    texto: `${lote} · revisão ${revisao || 'sem data'} · até ${pendentes} livros e ${materiais_pendentes || 0} outros materiais aptos.`,
+    texto: `${lote} · revisão ${revisao || 'sem data'} · até ${livros} livros e ${materiais || 0} outros materiais aptos.`,
     alerta:'O motor consulta o catálogo e registra o resultado de cada livro.',
     confirmarTexto:'Sim, iniciar envio',
-    acao:()=>iniciarExpressa('enviar', origem, sha)
+    acao:()=>iniciarExpressa('enviar', origem, sha, {escopo})
   });
 }
 async function iniciarExpressa(acao, origem=loteExpressa, sha, opcoes={}){
   try {
     const dados = await api('/api/via-expressa', {acao, origem, sha, ...opcoes});
     jobAtual = dados.job_id;
+    jobOcupado = true;
+    $('expressaProcessar').disabled = true;
     $('expressaValidar').disabled = true;
     $('expressaEnviar').disabled = true;
     $('expressaRever').disabled = true;
@@ -638,6 +818,44 @@ async function iniciarLimpezaBackup(acao, sha){
     atualizarJob();
   } catch(e) { $('limpezaBackupResumo').textContent = e.message; }
 }
+let previaLimpezaDrive = {};
+function renderizarLimpezaLote(dados){
+  previaLimpezaDrive = dados;
+  $('limpezaDriveExecutar').disabled = clienteAntigo || jobOcupado || !dados.sha || dados.copias_identicas<=dados.movidos || dados.origem!==$('expressaLote').value || dados.catalogo!==$('catalogoBackup').value;
+  const resumo = $('limpezaLoteResumo'), link = $('limpezaLoteRelatorio');
+  resumo.textContent = dados.origem ?
+    `${dados.confirmados} cadastros confirmados; ${dados.copias_identicas} cópias idênticas; ${dados.pendentes} ainda sem prova. Cópias já arquivadas: ${dados.movidos || 0}.` :
+    'Selecione o lote e confira suas cópias no Catálogo. Isso não move arquivos do manifesto.';
+  link.hidden = !dados.origem;
+  if (dados.origem) link.href = '/api/via-expressa?relatorio=limpeza_lote&origem=' + encodeURIComponent(dados.origem);
+}
+async function conferirLimpezaLote(todos=false){
+  try {
+    const origem = $('expressaLote').value;
+    if (!todos && !origem) throw new Error('Selecione um lote validado.');
+    const dados = await api('/api/via-expressa', {acao:todos?'limpeza_todos_lotes':'limpeza_lote', origem:todos?$('expressaBase').value:origem, catalogo:$('catalogoBackup').value});
+    jobAtual = dados.job_id;
+    atualizarJob();
+  } catch(e) { $('limpezaLoteResumo').textContent = e.message; }
+}
+async function desativarVarredura(){
+  try{
+    await api('/api/via-expressa',{acao:'limpeza_incremental_pausar'});
+    $('limpezaLoteResumo').textContent='Varredura automática pausada. Nenhum arquivo alterado.';
+  }catch(e){$('limpezaLoteResumo').textContent=e.message;}
+}
+function confirmarLimpezaDrive(){
+  const d=previaLimpezaDrive;
+  if (!d.sha || d.origem!==$('expressaLote').value || d.catalogo!==$('catalogoBackup').value) return;
+  abrirModal({titulo:'Limpar cópias redundantes no Google Drive?',
+    texto:`Até ${d.copias_identicas-d.movidos} PDFs do lote poderão ir para a Lixeira do Drive.`,
+    alerta:'O Catálogo, o manifesto, fichas e capas permanecem. Cada PDF exige diário oficial, SHA de origem e backup, e recibo compartilhado confirmado.',
+    confirmarTexto:'Mover cópias comprovadas para a Lixeira do Drive',classe:'danger',
+    acao:async()=>{try{
+      const r=await api('/api/via-expressa',{acao:'limpeza_drive_executar',origem:d.origem,catalogo:d.catalogo,sha:d.sha});
+      jobAtual=r.job_id; $('limpezaDriveExecutar').disabled=true; atualizarJob();
+    }catch(e){$('limpezaLoteResumo').textContent=e.message;}}});
+}
 function confirmarLimpeza(){
   const {sha, aptos, movidos} = previaLimpeza;
   abrirModal({
@@ -650,29 +868,59 @@ function confirmarLimpeza(){
   });
 }
 async function atualizarJob(){
-  if(!jobAtual) return;
-  const data = await api('/api/job?id=' + encodeURIComponent(jobAtual));
-  const map = telaAtual === 'enviar' ? telasJob.enviar : telaAtual === 'revisar' ? telasJob.revisar : telasJob.preparar;
-  $(map[0]).textContent = data.nome + ' — ' + data.estado;
-  $(map[1]).textContent = data.etapa_atual || 'aguardando…';
-  $(map[2]).textContent = (data.linhas || []).join('\n');
-  $(map[2]).scrollTop = $(map[2]).scrollHeight;
-  $(map[3]).style.display = data.estado === 'rodando' ? 'block' : 'none';
-  if(data.estado === 'concluido' || data.estado === 'erro') {
-    carregarStatus();
-    if(data.nome.startsWith('Via Expressa')) {
-      estadoExpressa(loteExpressa);
-      const espaco = await api('/api/via-expressa');
-      renderizarLimpezaBackup(espaco.limpeza || {}, espaco.catalogo);
+  if (consultandoJob) return;
+  consultandoJob = true;
+  try {
+    // O servidor é a autoridade também para tarefas iniciadas em outra janela.
+    const data = await api('/api/job');
+    if (!data.id) {
+      jobAtual = null;
+      jobOcupado = false;
+      assinaturaJob = '';
+      atualizarBotoesExpressa();
+      for (const map of Object.values(telasJob)) {
+        $(map[0]).textContent = 'Nenhum processo em execução';
+        $(map[1]).textContent = 'Aguardando ação do operador.';
+        $(map[2]).textContent = '';
+        $(map[3]).style.display = 'none';
+      }
+      return;
     }
-  }
-  if(data.estado === 'rodando') setTimeout(atualizarJob, 1200);
+    const assinatura = data.id + ':' + data.estado;
+    const mudou = assinatura !== assinaturaJob;
+    jobAtual = data.id;
+    jobOcupado = data.estado === 'rodando';
+    for (const map of Object.values(telasJob)) {
+      $(map[0]).textContent = data.nome + ' — ' + data.estado;
+      $(map[1]).textContent = data.etapa_atual || 'aguardando…';
+      $(map[2]).textContent = (data.linhas || []).join('\n');
+      $(map[2]).scrollTop = $(map[2]).scrollHeight;
+      $(map[3]).style.display = jobOcupado ? 'block' : 'none';
+    }
+    assinaturaJob = assinatura;
+    atualizarBotoesExpressa();
+    if (mudou && !jobOcupado) {
+      await carregarStatus();
+      if(data.nome.startsWith('Via Expressa')) {
+        await estadoExpressa(loteExpressa);
+        const espaco = await api('/api/via-expressa');
+        renderizarLimpezaBackup(espaco.limpeza || {}, espaco.catalogo);
+        // O relatório do Drive é carregado por estadoExpressa para o lote selecionado.
+      }
+    }
+  } catch(e) {
+    if (telaAtual === 'enviar') $('jobEtapaEnvio').textContent = 'Reconectando ao console: ' + e.message;
+  } finally { consultandoJob = false; }
 }
+setInterval(atualizarJob, 1200);
+
 $('uploadForm').addEventListener('submit', async ev => {
   ev.preventDefault();
   const form = new FormData(ev.target);
   $('uploadMsg').textContent = 'importando…';
-  const r = await fetch('/api/upload', {method:'POST', body:form});
+  if(clienteAntigo){ $('uploadMsg').textContent='Recarregue a janela.'; return; }
+  const r = await fetch('/api/upload', {method:'POST', headers:{'X-Biblio-Motor':clienteMotor}, body:form});
+  if (r.headers.get('X-Biblio-Motor') && r.headers.get('X-Biblio-Motor') !== clienteMotor) { bloquearCliente(); return; }
   const data = await r.json();
   $('uploadMsg').textContent = data.message;
   await carregarStatus();
@@ -696,14 +944,18 @@ class Handler(BaseHTTPRequestHandler):
         bruto = json.dumps(dados, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("X-Biblio-Motor", VERSAO_MOTOR)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(bruto)))
         self.end_headers()
         self.wfile.write(bruto)
 
     def _html(self):
-        bruto = HTML.encode("utf-8")
+        bruto = html_atual().encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("X-Biblio-Motor", VERSAO_MOTOR)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(bruto)))
         self.end_headers()
         self.wfile.write(bruto)
@@ -719,6 +971,7 @@ class Handler(BaseHTTPRequestHandler):
                 "app": APP_ID,
                 "raiz": str(self.raiz),
                 "versao_motor": VERSAO_MOTOR,
+                "versao_app": VERSAO_APP,
                 "caminho_motor": str(_BASE_MOTOR),
                 "ocupado": bool(svc.JOBS.ultimo() and svc.JOBS.ultimo().estado == 'rodando'),
             })
@@ -754,15 +1007,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == "/api/job":
             job_id = urllib.parse.parse_qs(url.query).get("id", [""])[0]
-            job = svc.JOBS.obter(job_id)
+            job = svc.JOBS.obter(job_id) if job_id else svc.JOBS.ultimo()
             if not job:
-                self._json({"erro": "processo não encontrado"}, 404)
+                self._json({"erro": "processo não encontrado"}, 404) if job_id else self._json({"id": None})
             else:
                 self._json(job.como_dict())
             return
         self.send_error(404)
 
     def do_POST(self):
+        # O cliente antigo não pode autorizar ações no novo motor (inclusive
+        # páginas 0.2.5 em cache, que não enviavam este cabeçalho).
+        if self.headers.get("X-Biblio-Motor") != VERSAO_MOTOR:
+            self._json({"erro": "Motor atualizado. Recarregue a janela antes de executar ações."}, 409)
+            return
         url = urllib.parse.urlparse(self.path)
         if url.path == "/api/claude":
             # Configuração com transmissão à nuvem: não aceitar formulário cross-site.
@@ -782,9 +1040,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 < tamanho <= 1024:
                     raise ValueError('requisição inválida')
                 dados = json.loads(self.rfile.read(tamanho))
-                if not isinstance(dados, dict) or set(dados) not in ({'ativo'}, {'gemini_reserva'}):
+                if not isinstance(dados, dict) or set(dados) not in ({'ativo'}, {'gemini_reserva'}, {'cadeia_reserva'}):
                     raise ValueError('informe apenas a configuração que deseja alterar')
-                self._json(consultar_claude.configurar_reserva(dados['gemini_reserva'])
+                self._json(consultar_claude.configurar_cadeia(dados['cadeia_reserva'])
+                           if 'cadeia_reserva' in dados else consultar_claude.configurar_reserva(dados['gemini_reserva'])
                            if 'gemini_reserva' in dados else consultar_claude.configurar(dados.get('ativo')))
             except (ValueError, OSError, RuntimeError, AttributeError) as exc:
                 self._json({'erro': str(exc)}, 400)
@@ -815,6 +1074,8 @@ class Handler(BaseHTTPRequestHandler):
             if relatorio:
                 if relatorio == "limpeza":
                     arquivo = limpeza.plano_path(self.raiz)
+                elif origem and relatorio == "limpeza_lote":
+                    arquivo = limpeza.plano_lote_path(self.raiz, origem)
                 elif estado and relatorio == "validacao":
                     arquivo = expressa.controle_lote(self.raiz, origem) / "validacao.json"
                 elif estado and relatorio == "envio":
@@ -838,6 +1099,7 @@ class Handler(BaseHTTPRequestHandler):
             job = svc.JOBS.ultimo()
             self._json({"base": config.get("base", ""), "ultima": config.get("ultima", ""),
                         "estado": estado, "limpeza": limpeza.status(self.raiz),
+                        "limpeza_lote": limpeza.status_lote(self.raiz, origem),
                         "catalogo": config.get("catalogo", ""),
                         "job_id": job.id if job and job.estado == "rodando"
                         and job.nome.startswith("Via Expressa") else None})
@@ -884,6 +1146,37 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"lotes": [i["origem"] for i in pastas if i["pronto"]],
                             "sem_manifesto": [i["origem"] for i in pastas if not i["pronto"]]})
                 return
+            if acao == "limpeza_incremental_pausar":
+                caminho=expressa.pasta_controle(self.raiz)/"origem.json"
+                config=expressa.ler(caminho,{})
+                expressa.salvar(caminho,{**config,"limpeza_incremental":False})
+                self._json({"ok":True})
+                return
+            if acao in ("limpeza_lote", "limpeza_todos_lotes", "limpeza_drive_executar"):
+                origem = expressa.normalizar_origem(dados.get("origem"))
+                catalogo = expressa.normalizar_origem(dados.get("catalogo"))
+                titulo = "Via Expressa · Conferir cópia do lote no Catálogo"
+                comando = svc.python_cmd("via_expressa_limpeza.py",
+                    {"limpeza_lote":"conferir_lote","limpeza_todos_lotes":"conferir_todos_lotes",
+                     "limpeza_drive_executar":"executar_lote_drive"}[acao],
+                    "--raiz", str(self.raiz), "--catalogo", catalogo, "--origem", origem)
+                if acao=="limpeza_drive_executar":
+                    sha=expressa.via.digest(dados.get("sha"))
+                    previa=limpeza.status_lote(self.raiz,origem)
+                    if (previa.get("sha")!=sha or previa.get("catalogo")!=catalogo
+                            or previa.get("copias_identicas",0)<=previa.get("movidos",0)):
+                        raise ValueError("Gere uma conferência deste lote e Catálogo antes da limpeza.")
+                    comando.extend(["--sha",sha])
+                    titulo="Via Expressa · Limpeza confirmada no Google Drive"
+                job = svc.JOBS.iniciar(titulo, [svc.Etapa(titulo, comando)], exclusivo=True)
+                if acao == "limpeza_todos_lotes":
+                    caminho=expressa.pasta_controle(self.raiz)/"origem.json"
+                    config=expressa.ler(caminho,{})
+                    expressa.salvar(caminho,{**config,"limpeza_incremental":True,
+                        "limpeza_base":origem,"limpeza_catalogo":catalogo,
+                        "limpeza_proxima_em":time.time()+1800})
+                self._json({"job_id": job.id})
+                return
             if acao in ("limpeza_previa", "limpeza_executar"):
                 catalogo = expressa.normalizar_origem(dados.get("catalogo"))
                 comando = svc.python_cmd(
@@ -902,23 +1195,31 @@ class Handler(BaseHTTPRequestHandler):
                 expressa.salvar(caminho, {**expressa.ler(caminho, {}), "catalogo": catalogo})
                 self._json({"job_id": job.id})
                 return
-            if acao not in ("validar", "enviar", "rever", "vincular", "ia", "ia_lote"):
+            if acao not in ("validar", "enviar", "rever", "vincular", "ia", "ia_lote", "processar"):
                 raise ValueError("Ação da Via Expressa desconhecida")
             origem = expressa.normalizar_origem(dados.get("origem"))
             comando = svc.python_cmd("via_expressa_envio.py", acao, "--raiz", str(self.raiz),
                                      "--origem", origem)
             titulos = {"validar": "Validação", "enviar": "Envio",
                        "rever": "Reavaliação de correspondências", "vincular": "Vínculo com catálogo",
-                       "ia": "Análise bibliográfica com IA", "ia_lote": "Análise do lote com IA"}
-            titulo = "Via Expressa · " + titulos[acao]
-            if acao != "validar":
+                       "ia": "Análise bibliográfica com IA", "ia_lote": "Análise do lote com IA",
+                       "processar": "Ciclo automático"}
+            titulo = "Via Expressa · " + titulos[acao] + " · " + origem.rsplit("/", 1)[-1]
+            escopo = dados.get("escopo", "nenhum" if acao == "processar" else "todos")
+            if acao in ("processar", "enviar"):
+                if escopo not in ("todos", "documentos", "livros") and not (acao == "processar" and escopo == "nenhum"):
+                    raise ValueError("Escopo de envio inválido.")
+                comando.extend(["--escopo", escopo])
+            if acao not in ("validar", "processar"):
                 sha = expressa.via.digest(dados.get("sha"))
                 estado = expressa.estado(self.raiz, origem)
                 if estado.get("sha") != sha:
                     raise ValueError("Valide a revisão atual antes de continuar.")
                 if acao in ("enviar", "rever"):
-                    quantidade = (estado["pendentes"] + estado["materiais_pendentes"]
-                                  if acao == "enviar" else estado["correspondencias"])
+                    quantidade = (estado["correspondencias"] if acao == "rever" else
+                                  estado["materiais_pendentes"] if escopo == "documentos" else
+                                  estado["pendentes"] if escopo == "livros" else
+                                  estado["pendentes"] + estado["materiais_pendentes"])
                     if estado.get("motivo_bloqueio") or not quantidade:
                         raise ValueError("A revisão não tem itens pendentes para esta ação.")
                 comando.extend(["--sha", sha])
@@ -1091,6 +1392,78 @@ def resolver_porta(inicial: int, abrir: bool) -> tuple[int, bool]:
     return alternativa, False
 
 
+def executar_retentativa_automatica(raiz):
+    """Uma única tarefa exclusiva, sem envio; nunca muda consentimento do provedor."""
+    status = consultar_claude.status()
+    if not status.get("ativo") or not status.get("cli_disponivel"):
+        return False
+    job = svc.JOBS.ultimo()
+    if job and job.estado == "rodando":
+        return False
+    proxima = expressa.proxima_retentativa(raiz)
+    if not proxima:
+        return False
+    origem, sha = proxima
+    titulo = "Via Expressa · Retentativa IA (sem cadastro) · " + origem.rsplit("/", 1)[-1]
+    cmd = svc.python_cmd("via_expressa_envio.py", "ia_retomar", "--raiz", str(raiz),
+                         "--origem", origem, "--sha", sha)
+    try:
+        svc.JOBS.iniciar(titulo, [svc.Etapa(titulo, cmd)], exclusivo=True)
+        return True
+    except RuntimeError:
+        return False
+
+
+def executar_varredura_incremental(raiz, *, agora=None):
+    agora=time.time() if agora is None else agora
+    controle=expressa.pasta_controle(raiz)
+    caminho=controle/"origem.json"
+    cfg=expressa.ler(caminho,{})
+    if not cfg.get("limpeza_incremental") or agora<cfg.get("limpeza_proxima_em",0):
+        return False
+    job=svc.JOBS.ultimo()
+    if job and job.estado=="rodando":
+        return False
+    auditoria=expressa.ler(controle/"limpeza-auditoria-incremental.json",{})
+    ultimo=auditoria.get("quando",0)
+    diario=raiz/"_controle"/"envios-api.json"
+    mudanca=diario.stat().st_mtime if diario.is_file() else 0
+    # O Catálogo é populado diariamente às 03h. Dar três horas de margem,
+    # executar uma única vez após 06h (hora local), ou na próxima abertura.
+    # Não martelar o Drive antes do backup; a execução manual é independente.
+    local=datetime.fromtimestamp(agora).astimezone()
+    corte=local.replace(hour=6,minute=0,second=0,microsecond=0)
+    if local<corte:
+        corte-=timedelta(days=1)
+    if ultimo>=corte.timestamp():
+        return False
+    pendentes=any(r.get("pendentes",0)>0 or r.get("estado")=="erro"
+                  for r in auditoria.get("lotes",[]))
+    if ultimo and mudanca<=ultimo and not pendentes:
+        return False
+    origem=expressa.normalizar_origem(cfg.get("limpeza_base"))
+    catalogo=expressa.normalizar_origem(cfg.get("limpeza_catalogo"))
+    titulo="Via Expressa · Varredura incremental (somente conferência)"
+    cmd=svc.python_cmd("via_expressa_limpeza.py","conferir_todos_lotes",
+                       "--raiz",str(raiz),"--origem",origem,"--catalogo",catalogo)
+    try:
+        svc.JOBS.iniciar(titulo,[svc.Etapa(titulo,cmd)],exclusivo=True)
+        expressa.salvar(caminho,{**cfg,"limpeza_proxima_em":agora+1800})
+        return True
+    except RuntimeError:
+        return False
+
+
+def monitorar_retentativas(raiz, parar):
+    while not parar.wait(60):
+        try:
+            if not executar_retentativa_automatica(raiz):
+                executar_varredura_incremental(raiz)
+        except (OSError, ValueError, RuntimeError, KeyError):
+            # A fila permanece no disco. Não imprimir fichas ou credenciais.
+            continue
+
+
 def main():
     ap = argparse.ArgumentParser(description="Interface visual local do Biblio Preparador")
     ap.add_argument("--raiz", default=str(svc.biblioteca_padrao()))
@@ -1107,11 +1480,15 @@ def main():
     print(f"Biblio Preparador visual aberto em: {url}", flush=True)
     if args.abrir:
         webbrowser.open(url)
+    parar = threading.Event()
+    monitor = threading.Thread(target=monitorar_retentativas, args=(Handler.raiz, parar), daemon=True)
+    monitor.start()
     try:
         servidor.serve_forever()
     except KeyboardInterrupt:
         print("\nBiblio Preparador encerrado.")
     finally:
+        parar.set()
         servidor.server_close()
 
 

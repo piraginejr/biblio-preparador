@@ -20,6 +20,7 @@ import validacao_bibliografica as bibliografia
 
 MANIFESTO = "00_MANIFESTO_VIA_EXPRESSA.json"
 CONTRATO = "pacote_pre_preparado_v1"
+CONTRATO_VALIDACAO = "via_expressa_multitipos_v2"
 ANEXOS = {
     "pdf": ("pdf_remoto", ".", {".pdf"}),
     "capa": ("capa_remota", "_capas", {".jpg", ".jpeg"}),
@@ -34,6 +35,17 @@ TIPOS_VIA_EXPRESSA = {
     "guia_de_curso": ("documento", "documento"),
     "apostila_ou_estudo": ("documento", "apostila"),
     "revista": ("revista", "revista"),
+    "periodico": ("revista", "periódico"),
+    "boletim": ("revista", "boletim"),
+    "jornal": ("revista", "jornal"),
+    "artigo_de_jornal": ("artigo de jornal", "artigo"),
+    "tese_ou_dissertacao": ("documento", "trabalho acadêmico"),
+    "tese": ("documento", "tese"),
+    "dissertacao": ("documento", "dissertação"),
+    "trabalho_academico": ("documento", "trabalho acadêmico"),
+    "documento": ("documento", "documento"),
+    "sermao": ("documento", "sermão"),
+    "apresentacao": ("documento", "apresentação"),
 }
 
 
@@ -189,6 +201,40 @@ class OrigemRclone:
             yield raiz
 
 
+PASTA_RECIBOS_LIMPEZA = "_recibos_limpeza"
+
+
+def caminho_recibo_limpeza(tombo, sha_pdf):
+    chave = hashlib.sha256((tombo + ":" + digest(sha_pdf)).encode()).hexdigest()
+    return PurePosixPath(PASTA_RECIBOS_LIMPEZA, chave+".json")
+
+
+def recibo_limpeza_valido(recibo, tombo, sha_pdf):
+    try:
+        return (recibo["contrato"] == "limpeza_drive_v1" and recibo["tombo"] == tombo
+                and digest(recibo["sha256"]) == sha_pdf and
+                digest(recibo["manifesto_sha256"]) == recibo["manifesto_sha256"]
+                and str(recibo["id_remoto"]).isascii() and str(recibo["id_remoto"]).isdigit()
+                and isinstance(recibo["bytes"], int) and recibo["bytes"]>0
+                and recibo["catalogo"] and recibo["copia"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def recibo_remoto(origem, tombo, sha_pdf, arq):
+    """Recibo compartilhado bloqueia reenvio de PDF já arquivado.
+    Não declara cadastro local sem diário oficial; sinaliza prova compartilhada."""
+    if not isinstance(origem, OrigemRclone) or arq in origem.inventario():
+        return None
+    caminho = caminho_recibo_limpeza(tombo, sha_pdf)
+    if caminho not in origem._arquivos:
+        return None
+    dados = json.loads(origem.executar("cat", origem.remoto+"/"+str(caminho), prazo=40))
+    if not recibo_limpeza_valido(dados, tombo, sha_pdf):
+        raise ValueError("Recibo de limpeza existente não confere; não reenviar.")
+    return dados
+
+
 def referencias(origem, item, legado, *, conferir=True):
     arquivos, hashes = {}, {}
     for papel, (chave, pasta, extensoes) in ANEXOS.items():
@@ -238,9 +284,14 @@ def conferir_ficha(lote, item, arquivos, hashes, legado, *, correcao=None):
         idioma = objeto(evidencias.get("idioma"), "idioma")
         tipo_origem = evidencias.get("tipo_obra")
         destino = texto(item.get("fila_destino"))
+        tipos_ficha = {tipo_origem, tipo_local}
+        if tipo_origem == "tese_ou_dissertacao":
+            tipos_ficha.update({"tese", "dissertação", "trabalho acadêmico"})
+            if ficha.get("tipo_documento") in tipos_ficha - {tipo_origem}:
+                tipo_local = ficha["tipo_documento"]
         if (not tipo_api or not destino or ocr.get("legivel") is not True
                 or idioma.get("atual") != ficha.get("idioma")
-                or ficha.get("tipo_documento") not in (tipo_origem, tipo_local)):
+                or ficha.get("tipo_documento") not in tipos_ficha):
             raise ValueError("Classificação ou evidências do material precisam de revisão.")
         if ficha.get("conflitos"):
             raise ValueError("A ficha de material ainda contém conflitos.")
@@ -249,13 +300,39 @@ def conferir_ficha(lote, item, arquivos, hashes, legado, *, correcao=None):
             ficha["pendencias"] = ""
         if ficha.get("pendencias"):
             raise ValueError("A ficha de material ainda contém pendências além do encaminhamento.")
-        if not texto(ficha.get("titulo")) or not texto(ficha.get("nmAutor0")):
-            raise ValueError("Confirme título e autoria ou entidade responsável do material.")
-        if tipo_api in ("artigo de revista", "revista"):
-            periodico = texto(ficha.get("periodico") or ficha.get("revista"))
-            if not periodico or not texto(str(ficha.get("data") or "")):
+        if not texto(ficha.get("titulo")):
+            raise ValueError("Confirme título do material.")
+        tem_autor = bool(texto(ficha.get("nmAutor0")) or any(
+            texto(a.get("nome")) if isinstance(a, dict) else texto(a)
+            for a in (ficha.get("autores") or [])))
+        # A API permite documentos anônimos; não presumir autoria nem
+        # afastar pendências/conflitos já indicados. Trabalhos acadêmicos
+        # e artigos continuam exigindo identificação da autoria.
+        if (tipo_api != "documento" or tipo_local in
+                {"tese", "dissertação", "trabalho acadêmico"}) and not tem_autor:
+            raise ValueError("Confirme autoria ou entidade responsável do material.")
+        if tipo_api in ("artigo de revista", "artigo de jornal", "revista"):
+            titulos = [texto(ficha.get(k)) for k in
+                       ("periodico", "revista", "titulo_publicacao", "jornal")
+                       if texto(ficha.get(k))]
+            if tipo_api == "revista" and not titulos:
+                titulos = [texto(ficha.get("titulo"))]
+            if len({bibliografia.normalizar(t) for t in titulos}) > 1:
+                raise ValueError("Títulos de publicação divergentes; confira o periódico.")
+            datas = [str(ficha[k]).strip() for k in ("data", "ano", "ano_publicacao")
+                     if ficha.get(k)]
+            anos = {m.group(0) for d in datas
+                    for m in re.finditer(r"(?<!\d)(?:1[5-9]|20)\d{2}(?!\d)", d)}
+            if not titulos or not anos or len(anos) != 1:
                 raise ValueError("Informe o periódico e o ano do fascículo no manifesto de revisão.")
-            ficha["series"] = periodico
+            ficha.setdefault("titulo_publicacao", titulos[0])
+            if not ficha.get("titulo_publicacao"):
+                ficha["titulo_publicacao"] = titulos[0]
+            # Compatibilidade: não sobrescrever série distinta já fornecida.
+            if not ficha.get("series"):
+                ficha["series"] = titulos[0]
+            if not ficha.get("data"):
+                ficha["data"] = datas[0]
         ficha.update(tipo_documento=tipo_local, situacao="pronto para cadastro específico")
         ficha.pop("revisao_manual_aprovada", None)
         return ficha
@@ -397,9 +474,23 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
             usados.update(arquivos.values())
             declarados[hashes["pdf"]] += 1
             registro["sha256_pdf"] = hashes["pdf"]
+            registro["tipo_obra"] = texto((item.get("evidencias") or {}).get("tipo_obra"))
+            if estado == "apto":
+                registro["tipo_api"] = "livro"
+            elif estado == "outro_tipo":
+                tipo_api, _ = classificar_material(item)
+                if tipo_api:
+                    registro["tipo_api"] = tipo_api
             anterior = diario.get(hashes["pdf"], {})
             if anterior.get("estado") == "cadastrado" and anterior.get("id_remoto"):
                 registro.update(estado="ja_cadastrado", id_remoto=anterior["id_remoto"])
+                continue
+            recibo = recibo_remoto(origem, tombo, hashes["pdf"], arquivos["pdf"])
+            if recibo:
+                registro.update(estado="revisar", motivos=["PDF arquivado após cadastro; "
+                                "recibo compartilhado no Drive. Conferir/sincronizar diário, não reenviar."],
+                                id_remoto=recibo["id_remoto"], arquivo_arquivado=True,
+                                recibo_limpeza=recibo)
                 continue
             referencias(origem, item, legado)
             tipo_api, _ = classificar_material(item)
@@ -413,6 +504,8 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
                     if texto(item.get(campo)):
                         registro[campo] = texto(item[campo])
                 if estado != "outro_tipo" or not tipo_api or legado:
+                    if estado == "outro_tipo" and not tipo_api:
+                        registro["motivo_encaminhamento"] = "Subtipo sem rota de cadastro; conferir material completo e classificação."
                     continue
                 registro["tipo_api"] = tipo_api
             candidatos.append((item, arquivos, hashes, registro))
@@ -452,7 +545,7 @@ def simular(lote, raiz_biblio=None, progresso=None, *, origem_rclone=None):
         if contagem[estado]:
             totais[estado] = contagem[estado]
     return {
-        "modo": "simulacao", "lote": origem.nome, "manifesto_legado": legado,
+        "modo": "simulacao", "contrato_validacao": CONTRATO_VALIDACAO, "lote": origem.nome, "manifesto_legado": legado,
         "revisao": dados.get("revisao_lote") or dados.get("gerado_em"),
         "revisao_confirmada": revisao_confirmada, "pendencia_revisao": pendencia_revisao,
         "manifesto_sha256": hashlib.sha256(bruto).hexdigest(),

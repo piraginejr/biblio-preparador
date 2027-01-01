@@ -30,7 +30,7 @@ class ClaudeUITest(unittest.TestCase):
 
     def post(self, dados, origin=None, tipo='application/json'):
         req = urllib.request.Request(self.url + '/api/claude', data=json.dumps(dados).encode(),
-                                     headers={'Content-Type': tipo, 'Origin': origin or self.url})
+                                     headers={"Content-Type": tipo, "Origin": origin or self.url, "X-Biblio-Motor": app.VERSAO_MOTOR})
         return urllib.request.urlopen(req, timeout=3)
 
     def test_status_e_ativacao_desativacao(self):

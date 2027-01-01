@@ -115,6 +115,98 @@ class ViaExpressaTest(unittest.TestCase):
         self.assertIn("pendências além", " ".join(resultado["itens"][0]["motivos"]))
         amostra.assert_not_called()
 
+    def preparar_material(self, subtipo, **campos):
+        self.item.update(estado="outro_tipo", fila_destino="materiais")
+        self.item["evidencias"]["tipo_obra"] = subtipo
+        self.ficha.update(tipo_documento=subtipo, situacao="outro_tipo",
+                          nmAutor0="Silva, Ana", pendencias="", **campos)
+        self.gravar_ficha()
+        self.item["ficha"] = self.ref(self.json)
+
+    def test_tese_e_dissertacao_sem_inventar_edicao(self):
+        self.preparar_material("tese_ou_dissertacao", universidade="Universidade Exemplo",
+                               tipo_tese="Dissertação", doi="10.0000/teste")
+        resultado, _ = self.simular()
+        self.assertEqual("apto_material", resultado["itens"][0]["estado"])
+        self.assertEqual("documento", resultado["itens"][0]["tipo_api"])
+        self.assertEqual("tese_ou_dissertacao", self.ficha["tipo_documento"])
+
+    def test_artigo_usa_campos_documentados_e_nao_sobrescreve_serie(self):
+        self.preparar_material("artigo_de_jornal", titulo_publicacao="Jornal Exemplo",
+                               ano="2024", series="Série especial", issn="0000-0000")
+        resultado, _ = self.simular()
+        self.assertEqual("apto_material", resultado["itens"][0]["estado"])
+        self.assertEqual("artigo de jornal", resultado["itens"][0]["tipo_api"])
+        via = via_expressa.OrigemLocal(self.lote)
+        arquivos, hashes = via_expressa.referencias(via, self.item, False)
+        locais = {k: via_expressa.resolver(via.raiz, str(v), *via_expressa.ANEXOS[k][1:])
+                  for k, v in arquivos.items()}
+        ficha = via_expressa.conferir_ficha(via.raiz, self.item, locais, hashes, False)
+        self.assertEqual("Série especial", ficha["series"])
+        self.assertEqual("2024", ficha["data"])
+        self.ficha["periodico"] = "Outro jornal"
+        self.gravar_ficha(); self.item["ficha"] = self.ref(self.json)
+        resultado, _ = self.simular()
+        self.assertEqual("outro_tipo", resultado["itens"][0]["estado"])
+        self.assertIn("divergentes", " ".join(resultado["itens"][0]["motivos"]))
+
+    def test_documento_anonimo_sem_pendencia_mas_fragmento_nao_e_documento(self):
+        self.preparar_material("documento")
+        self.ficha.pop("nmAutor0")
+        self.gravar_ficha(); self.item["ficha"] = self.ref(self.json)
+        resultado, _ = self.simular()
+        self.assertEqual("apto_material", resultado["itens"][0]["estado"])
+        self.item["evidencias"]["tipo_obra"] = "obra_fracionada_capitulos"
+        self.ficha["tipo_documento"] = "obra_fracionada_capitulos"
+        self.gravar_ficha(); self.item["ficha"] = self.ref(self.json)
+        resultado, amostra = self.simular()
+        self.assertEqual("outro_tipo", resultado["itens"][0]["estado"])
+        self.assertIn("sem rota", resultado["itens"][0]["motivo_encaminhamento"])
+        amostra.assert_not_called()
+
+    def test_outro_tipo_pendente_passa_pela_ia_antes_da_bancada(self):
+        self.preparar_material("tese")
+        self.ficha["pendencias"] = "autoria não comprovada"
+        self.gravar_ficha(); self.item["ficha"] = self.ref(self.json)
+        raiz = self.lote.parent / "livros"; raiz.mkdir()
+        rel, _ = self.simular(raiz)
+        origem = str(self.lote)
+        envio.salvar(envio.controle_lote(raiz, origem) / "validacao.json", rel)
+        st = envio.estado(raiz, origem)
+        self.assertTrue(st["pendencias"][0]["ia_elegivel"])
+        self.assertEqual("outro_tipo", st["pendencias"][0]["estado"])
+        with patch("consultar_claude.status", return_value={"ativo": True}), patch.object(
+                envio, "analisar_pendencia") as analisar:
+            envio.analisar_pendencias(raiz, origem, rel["manifesto_sha256"])
+            analisar.assert_called_once_with(raiz, origem, rel["manifesto_sha256"], self.item["tombo_id"])
+
+    def test_ia_documental_nao_libera_cadastro_ou_muda_ficha(self):
+        self.preparar_material("tese")
+        self.ficha["pendencias"] = "autoria não comprovada"
+        self.gravar_ficha(); self.item["ficha"] = self.ref(self.json)
+        raiz = self.lote.parent / "livros"; raiz.mkdir()
+        rel, _ = self.simular(raiz)
+        origem = str(self.lote); sha = rel["manifesto_sha256"]
+        pasta = envio.controle_lote(raiz, origem)
+        envio.salvar(pasta/"validacao.json", rel)
+        original = self.json.read_bytes()
+        prep = Mock(); prep.paginas_pdftotext.return_value = ["Tese de exemplo"]
+        api = via_expressa.carregar_motor("api_ia_teste", "enviar-livro-api.py")
+        with patch("consultar_claude.status", return_value={"ativo": True}), patch(
+                "consultar_claude.analisar", return_value={"estado": "analisado", "aprovacao": {"indevida": True}}), patch.object(
+                via_expressa, "carregar_motor", side_effect=[prep, api]):
+            envio.analisar_pendencia(raiz, origem, sha, self.item["tombo_id"])
+        resultado = envio.ler(pasta/("ia-"+sha+".json"))[self.item["tombo_id"]]
+        self.assertEqual("documento", resultado["rota_material"])
+        self.assertNotIn("aprovacao", resultado)
+        self.assertEqual(original, self.json.read_bytes())
+
+    def test_revalidacao_obrigatoria_sem_apagar_estado_confirmado(self):
+        r, _ = self.simular()
+        self.assertIsNone(envio.bloqueio(r) or None)
+        r.pop("contrato_validacao")
+        self.assertIn("Revalide", envio.bloqueio(r))
+
     def test_hash_diferente_bloqueia(self):
         self.pdf.write_bytes(self.pdf.read_bytes().replace(b"teste", b"troca"))
         resultado, amostra = self.simular()
@@ -270,6 +362,67 @@ class ViaExpressaTest(unittest.TestCase):
         envio.salvar(envio.controle_lote(raiz, str(self.lote)) / "validacao.json", relatorio)
         return raiz, str(self.lote), relatorio["manifesto_sha256"]
 
+    def test_ciclo_sem_envio_processa_uma_vez_todas_as_pendencias(self):
+        raiz, origem, sha = self._configurar_envio()
+        inicial = dict(sha=sha, motivo_bloqueio="", pendencias=[
+            {"ia_elegivel": True, "tombo": "A", "ia": None},
+            {"ia_elegivel": True, "tombo": "B", "ia": {"estado": "analisado"}}])
+        final = dict(inicial, andamento={"apto": 1}, pendentes=1,
+                     materiais_pendentes=0, correspondencias=0, aprovados_ia=1)
+        with patch.object(envio, "validar_lote") as validar, patch.object(
+                envio, "estado", side_effect=[inicial, final]), patch.object(
+                envio, "analisar_pendencias") as ia, patch.object(envio, "enviar_lote") as enviar:
+            envio.processar_lote(raiz, origem)
+        validar.assert_called_once_with(raiz, origem)
+        ia.assert_called_once_with(raiz, origem, sha)
+        enviar.assert_not_called()
+
+    def test_ciclo_envio_limitado_ao_escopo_e_revisao(self):
+        raiz, origem, sha = self._configurar_envio()
+        estado = dict(sha=sha, motivo_bloqueio="", pendencias=[], andamento={},
+                      pendentes=1, materiais_pendentes=2, correspondencias=0, aprovados_ia=0)
+        with patch.object(envio, "validar_lote"), patch.object(
+                envio, "estado", return_value=estado), patch.object(
+                envio, "analisar_pendencias") as ia, patch.object(envio, "enviar_lote") as enviar:
+            envio.processar_lote(raiz, origem, escopo="documentos")
+        ia.assert_not_called()
+        enviar.assert_called_once_with(raiz, origem, sha, escopo="documentos")
+
+    def test_ciclo_revisao_mudou_impede_envio(self):
+        raiz, origem, sha = self._configurar_envio()
+        estado = dict(sha=sha, motivo_bloqueio="", pendencias=[])
+        with patch.object(envio, "validar_lote"), patch.object(
+                envio, "estado", side_effect=[estado, dict(estado, sha="outro")]), patch.object(
+                envio, "enviar_lote") as enviar:
+            with self.assertRaisesRegex(ValueError, "revisão mudou"):
+                envio.processar_lote(raiz, origem, escopo="todos")
+        enviar.assert_not_called()
+
+    def test_escopo_documentos_exclui_livro_mesmo_apto(self):
+        raiz, origem, sha = self._configurar_envio()
+        with patch.object(envio, "cadastrar") as cadastrar:
+            envio.enviar_lote(raiz, origem, sha, escopo="documentos")
+        cadastrar.assert_not_called()
+        self.assertEqual(1, envio.estado(raiz, origem)["pendentes"])
+
+    def test_escopo_documentos_inclui_tese_e_preserva_livros(self):
+        self.preparar_material("tese_ou_dissertacao", universidade="Universidade Exemplo",
+                               tipo_tese="Dissertação")
+        raiz = self.lote.parent / "livros"
+        raiz.mkdir()
+        rel, _ = self.simular(raiz)
+        self.assertEqual(1, rel["totais"]["apto_material"])
+        origem, sha = str(self.lote), rel["manifesto_sha256"]
+        envio.salvar(envio.controle_lote(raiz, origem) / "validacao.json", rel)
+        api = unittest.mock.MagicMock()
+        with patch("via_expressa.carregar_motor", return_value=api), patch.object(
+                envio, "cadastrar", return_value={"estado": "cadastrado", "id": 123}) as cadastrar:
+            envio.enviar_lote(raiz, origem, sha, escopo="livros")
+            cadastrar.assert_not_called()
+            envio.enviar_lote(raiz, origem, sha, escopo="documentos")
+            envio.enviar_lote(raiz, origem, sha, escopo="documentos")
+            cadastrar.assert_called_once()
+
     def test_envio_bloqueia_revisao_alterada(self):
         raiz, origem, sha = self._configurar_envio()
         (self.lote / via_expressa.MANIFESTO).write_text("{}", encoding="utf-8")
@@ -305,6 +458,44 @@ class ViaExpressaTest(unittest.TestCase):
             cadastrar.assert_not_called()
         self.assertEqual({"ja_cadastrado": 1}, envio.estado(raiz, origem)["enviados"])
 
+    def test_evidencia_preserva_ficha_original_campos_nao_mapeados_e_payload(self):
+        self.ficha.update(doi="10.0000/teste", paginas_impressas="34–45",
+                          volume="2", metadado_futuro={"valor": "preservar"})
+        self.gravar_ficha(); self.item["ficha"] = self.ref(self.json)
+        self.simular()
+        raiz = self.lote.parent / "livros"
+        origem = via_expressa.OrigemLocal(self.lote)
+        api = via_expressa.carregar_motor("api_evidencia", "enviar-livro-api.py")
+        sessao = Mock()
+        with patch("validacao_bibliografica.auditar", return_value=[]), patch.object(
+                via_expressa, "amostrar_pdf", return_value={"paginas": 42}), patch.object(
+                api, "consultar_livro", return_value={"encontrado": True, "id": 900}):
+            r = envio.cadastrar(self.item, origem, origem.manifesto(), raiz, api, None, sessao, "teste")
+            r2 = envio.cadastrar(self.item, origem, origem.manifesto(), raiz, api, None, sessao, "teste")
+            sessao.post.assert_not_called()
+        self.assertEqual("correspondencia", r["estado"])
+        ref = r["evidencia_metadados"]
+        self.assertEqual(ref, r2["evidencia_metadados"])
+        arquivo = raiz / ref["arquivo"]
+        self.assertEqual(ref["sha256"], hashlib.sha256(arquivo.read_bytes()).hexdigest())
+        evidencia = json.loads(arquivo.read_bytes())
+        self.assertEqual(self.ficha, evidencia["ficha_original"])
+        self.assertEqual("34–45", evidencia["ficha_original"]["paginas_impressas"])
+        self.assertEqual("10.0000/teste", evidencia["payload_previsto"]["doi"])
+        self.assertNotIn("paginas_impressas", evidencia["payload_previsto"])
+
+    def test_conferencia_tipo_por_id_nao_cadastra_nem_altera(self):
+        api = via_expressa.carregar_motor("api_confere_tipo", "enviar-livro-api.py")
+        sessao = Mock()
+        r = Mock(status_code=200)
+        r.json.return_value = {"encontrado": True, "candidatos": [{"id": 900, "tipo": 5}]}
+        with patch.object(api, "post_consulta_com_espera", return_value=r) as consultar:
+            self.assertEqual("confirmado", envio.conferir_tipo_remoto(api, sessao, "teste", 900, "documento")["estado"])
+            self.assertEqual({"action": "consultar_livro", "id": 900}, consultar.call_args.args[2])
+            self.assertEqual("divergente", envio.conferir_tipo_remoto(api, sessao, "teste", 900, "livro")["estado"])
+        with patch.object(api, "post_consulta_com_espera", side_effect=OSError):
+            self.assertEqual("pendente", envio.conferir_tipo_remoto(api, sessao, "teste", 900, "documento")["estado"])
+
     def test_cadastro_oficial_recebe_ficha_validada_e_checa_duplicidade(self):
         self.simular()
         raiz = self.lote.parent / "livros"
@@ -316,9 +507,15 @@ class ViaExpressaTest(unittest.TestCase):
                 via_expressa, "amostrar_pdf", return_value={"paginas": 42}), patch.object(
                 api, "consultar_livro", return_value={"encontrado": False}), patch.object(
                 api, "enviar", return_value={"estado": "cadastrado", "id_remoto": 200,
-                                            "datacriacao": "2026-12-29"}) as enviar:
+                                            "datacriacao": "2026-12-29"}) as enviar, patch.object(
+                envio, "conferir_tipo_remoto", return_value={"estado": "pendente", "tipo_esperado": "1"}) as conferir:
             r = envio.cadastrar(self.item, via, via.manifesto(), raiz, api, None, sessao, "teste")
             self.assertEqual(200, r["id"])
+            self.assertEqual("cadastrado", r["estado"])
+            self.assertEqual("pendente", r["conferencia_tipo"]["estado"])
+            self.assertEqual("livro", r["tipo_api"])
+            self.assertEqual(enviar.call_args.kwargs["evidencia_via"], r["evidencia_metadados"])
+            conferir.assert_called_once_with(api, sessao, "teste", 200, "livro")
             self.assertTrue(enviar.call_args.kwargs["realmente"])
             self.assertFalse(enviar.call_args.args[0].exists())
 

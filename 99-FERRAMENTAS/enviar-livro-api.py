@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+from urllib.parse import urlsplit
 from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -53,8 +54,8 @@ FILAS_ESPECIFICAS = {
 LIMITE_OTIMIZACAO_BYTES = 50_000_000
 LIMITE_ENVIO_BYTES = 200_000_000
 FUSO_CURITIBA = ZoneInfo("America/Sao_Paulo")
-OPERADOR_EMAIL = "renan@pibcuritiba.org.br"
-REMETENTE_EMAIL = "piraginejr@gmail.com"
+OPERADOR_EMAIL = os.environ.get("BIBLIO_OPERADOR_EMAIL", "operador@example.invalid")
+REMETENTE_EMAIL = os.environ.get("BIBLIO_REMETENTE_EMAIL", "remetente@example.invalid")
 IDIOMAS = {"por": "portugues", "spa": "espanhol",
            "fre": "frances", "eng": "ingles"}
 # Valores confirmados pelo operador do sistema em 18/08/2026. A API atual
@@ -503,6 +504,36 @@ def reconciliar_resultado_incerto(ficha_path, digest, controle, registro,
     return registro
 
 
+# Contrato API Biblio v2.0, conferido em 31/12/2026:
+# https://apibib.pibcuritiba.org.br/documentacao.html#campos
+# Não transmite campos locais, nem reutiliza uma coluna com semântica distinta.
+# paginas é a quantidade de páginas; intervalos impressos ficam preservados.
+CAMPOS_BIBLIOGRAFICOS_API = (
+    "nvolumes", "doi", "issn", "publicacao", "titulo_publicacao",
+    "titulo_serie", "texto_serie", "abrev_jornal", "numero_chamada", "secao",
+    "tipo_tese", "universidade", "repositorio", "direitos", "nota", "extra",
+    "data_acesso", "anexo1", "anexo2", "anexo3",
+)
+
+
+def escalar_bibliografico(valor):
+    return valor if isinstance(valor, (str, int, float)) and not isinstance(valor, bool) else ""
+
+
+def url_bibliografica(valor):
+    if not isinstance(valor, str):
+        return ""
+    try:
+        p = urlsplit(valor.strip())
+        # Não exportar links de armazenamento temporário ou autenticado.
+        if (p.scheme in ("http", "https") and p.hostname and not p.username
+                and not p.password and not p.query and not p.fragment):
+            return valor.strip()
+    except ValueError:
+        pass
+    return ""
+
+
 def montar_payload(ficha, tipo_api="livro"):
     if tipo_api not in TIPOS_API:
         raise ValueError(f"tipo de API desconhecido: {tipo_api}")
@@ -516,6 +547,11 @@ def montar_payload(ficha, tipo_api="livro"):
                 "nome": nome_para_api(item["nome"]),
                 "desc": item.get("desc", "Autor") or "Autor",
             })
+    if not autores:
+        for item in ficha.get("autores", []) or []:
+            if isinstance(item, str) and item.strip() and _chave_textual(item) not in {
+                    "autor nao identificado", "autor desconhecido", "nao identificado", "identificado nao"}:
+                autores.append({"nome": nome_para_api(item), "desc": "Autor"})
     if not autores:
         autor = nome_para_api(ficha.get("nmAutor0", ""))
         if _chave_textual(ficha.get('nmAutor0')) in {'autor nao identificado','autor desconhecido','nao identificado','identificado nao'}:
@@ -550,6 +586,16 @@ def montar_payload(ficha, tipo_api="livro"):
         "status": "1",
         "autores": json.dumps(autores, ensure_ascii=False),
     }
+    for campo in CAMPOS_BIBLIOGRAFICOS_API:
+        mapa[campo] = escalar_bibliografico(ficha.get(campo))
+    if not mapa["titulo_publicacao"] and tipo_api in {"artigo de revista", "artigo de jornal", "revista"}:
+        mapa["titulo_publicacao"] = escalar_bibliografico(
+            ficha.get("periodico") or ficha.get("revista") or ficha.get("jornal"))
+    if not mapa["data"]:
+        mapa["data"] = escalar_bibliografico(ficha.get("ano") or ficha.get("ano_publicacao"))
+    if not mapa["nserie"]:
+        mapa["nserie"] = escalar_bibliografico(ficha.get("nserie"))
+    mapa["url"] = url_bibliografica(ficha.get("url"))
     return {k: texto_seguro_api(v) for k, v in mapa.items()
             if v not in (None, "")}
 
@@ -1455,6 +1501,8 @@ table{{border-collapse:collapse;width:100%}} th,td{{padding:8px;border-bottom:1p
 
 def criar_rascunho_operador(raiz, destinatario=OPERADOR_EMAIL,
                             remetente=REMETENTE_EMAIL, executor=subprocess.run):
+    if executor is subprocess.run and (not destinatario or not remetente or destinatario.endswith(".invalid") or remetente.endswith(".invalid")):
+        raise ValueError("Configure BIBLIO_OPERADOR_EMAIL e BIBLIO_REMETENTE_EMAIL para criar um rascunho real.")
     raiz = pathlib.Path(raiz).expanduser().resolve()
     relatorio, caminhos = gerar_relatorio_rejeicoes(raiz)
     if not relatorio["casos"]:
@@ -1475,7 +1523,7 @@ def criar_rascunho_operador(raiz, destinatario=OPERADOR_EMAIL,
     resumo = relatorio["resumo_por_codigo"]
     assunto = (f"[API Biblio] Relatorio tecnico - "
                f"{relatorio['total_rejeicoes']} rejeicoes no cadastro de livros")
-    corpo = f"""Olá, Renan,
+    corpo = f"""Olá, equipe,
 
 Durante o teste controlado de cadastro sequencial de livros, a API aceitou os demais itens e devolveu rejeição confirmada para {relatorio['total_rejeicoes']} casos.
 
@@ -1490,7 +1538,7 @@ Solicitação principal: permitir ISBN vazio para obras legitimamente sem ISBN, 
 Após a correção, faremos um novo teste com somente um livro antes de liberar os demais rejeitados.
 
 Atenciosamente,
-Piragine Jr."""
+Equipe Biblio."""
     script = pathlib.Path(__file__).with_name("criar-email-relatorio.applescript")
     if not script.is_file():
         raise FileNotFoundError(f"integracao com Mail nao encontrada: {script}")
@@ -1528,7 +1576,7 @@ def preview(payload, pdf, capa, digest):
     }
 
 
-def verificar_titulo_para_cadastro(sessao, chave, ficha, substituir_id=None):
+def verificar_titulo_para_cadastro(sessao, chave, ficha, substituir_id=None, *, tipo_api=None):
     """Consulta todos os homônimos antes da inclusão pura da API atual.
 
     Resposta legada/incompleta continua protegida. Igualdade só de título
@@ -1561,6 +1609,8 @@ def verificar_titulo_para_cadastro(sessao, chave, ficha, substituir_id=None):
         tipo_local = ficha.get('tipo_documento', 'livro')
         tipo = ('1' if tipo_local == 'livro' else '2' if tipo_local in
                 {'revista','periódico','boletim','jornal'} else '3' if tipo_local == 'artigo' else '5')
+        if tipo_api is not None:
+            tipo = TIPOS_API[tipo_api]
         autor = _chave_autor(ficha.get('nmAutor0'))
         isbn = normalizar_isbn_consulta(ficha.get('isbn'))
         distintos = []
@@ -1710,7 +1760,7 @@ def pdf_validado_para_envio(pdf):
 
 
 def enviar(ficha_path, realmente=False, chave="", sessao=None,
-           tipo_api="livro", substituir_id=None):
+           tipo_api="livro", substituir_id=None, evidencia_via=None):
     ficha_path = pathlib.Path(ficha_path).expanduser().resolve()
     ficha = json.loads(ficha_path.read_text(encoding="utf-8"))
     pdf = caminho_local(ficha.get("pdf_preparado") or ficha.get("pdf_original")
@@ -1776,7 +1826,7 @@ def enviar(ficha_path, realmente=False, chave="", sessao=None,
 
     sessao = sessao or criar_sessao_api()
     consulta_colisao = verificar_titulo_para_cadastro(
-        sessao,chave,ficha,substituir_id=substituir_id)
+        sessao,chave,ficha,substituir_id=substituir_id,tipo_api=tipo_api)
     registro = {
         "sha256": digest, "isbn": ficha.get("isbn", ""),
         "titulo": ficha.get("titulo", ""), "arquivo": str(pdf),
@@ -1785,7 +1835,13 @@ def enviar(ficha_path, realmente=False, chave="", sessao=None,
         "estado": "envio iniciado - resultado ainda incerto",
         "iniciado_em": agora(), "endpoint": ENDPOINT,
         "consulta_colisao_titulo": consulta_colisao,
+        # Diário privado; mantém payload exato (sem chave/headers) e ficha
+        # validada. Nunca publicar estes campos nem retroinventar históricos.
+        "ficha_validada": ficha,
+        "payload_previsto": dict(payload),
     }
+    if evidencia_via is not None:
+        registro["evidencia_via"] = evidencia_via
     if substituir_id is not None:
         registro['substitui_id'] = substituir_id
     controle["envios"][digest] = registro
@@ -1801,6 +1857,7 @@ def enviar(ficha_path, realmente=False, chave="", sessao=None,
             # da assinatura bibliográfica usada para reconhecer revisões.
             registro["datacriacao"] = datetime.now(FUSO_CURITIBA).date().isoformat()
             payload["datacriacao"] = registro["datacriacao"]
+            registro["payload_enviado"] = dict(payload)
             identidade = "|".join((ENDPOINT, digest, registro["assinatura_ficha"],
                                    sha256(capa), registro["sha256_pdf_enviado"],
                                    registro["datacriacao"]))

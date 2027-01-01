@@ -474,6 +474,28 @@ class EnviarLivroApiTest(unittest.TestCase):
             self.assertEqual("3", api.montar_payload(
                 ficha, tipo_api="artigo de revista")["tipo"])
 
+    def test_payload_documentado_preserva_semantica_paginas_e_campos_locais(self):
+        ficha = {"titulo": "Artigo Exemplo", "tipo_documento": "artigo",
+                 "doi": "10.1000/abc", "issn": "1234-5678",
+                 "periodico": "Jornal Exemplo", "universidade": "Universidade Exemplo",
+                 "tipo_tese": "Dissertação", "nPaginas": 6, "paginas_impressas": "20–25",
+                 "numero": "7", "nserie": "2", "series": "Série documental",
+                 "url": "https://example.org/artigo", "chicago": {"bibliografia": "local"},
+                 "metadado_futuro": "preservar"}
+        antes = json.dumps(ficha, sort_keys=True)
+        d = api.montar_payload(ficha, tipo_api="artigo de jornal")
+        for k, v in {"tipo":"4", "doi":"10.1000/abc", "issn":"1234-5678",
+                     "titulo_publicacao":"Jornal Exemplo", "universidade":"Universidade Exemplo",
+                     "tipo_tese":"Dissertação", "paginas":"6", "nserie":"2",
+                     "url":"https://example.org/artigo", "series":"Série documental"}.items():
+            self.assertEqual(v, d[k])
+        self.assertNotIn("numero", d)
+        self.assertNotIn("paginas_impressas", d)
+        self.assertNotIn("chicago", d)
+        self.assertNotIn("metadado_futuro", d)
+        self.assertEqual(antes, json.dumps(ficha, sort_keys=True))
+        self.assertNotIn("url", api.montar_payload({"titulo":"Documento", "url":"https://example.org/x?token=secret"}, "documento"))
+
     def test_revista_completa_usa_tipo_dois(self):
         ficha = {
             "titulo": "Voice", "tipo_documento": "revista",
