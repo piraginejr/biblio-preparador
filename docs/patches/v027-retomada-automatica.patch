@@ -1,0 +1,678 @@
+--- a/99-FERRAMENTAS/via_expressa_envio.py
++++ b/99-FERRAMENTAS/via_expressa_envio.py
+@@ -66,6 +66,19 @@
+         return padrao
+ 
+ 
++def sincronizar_diretorio(pasta):
++    # A sincronização do arquivo é obrigatória; diretórios nem sempre
++    # suportam fsync em todos os sistemas (Windows/volumes externos).
++    try:
++        fd = os.open(pasta, os.O_RDONLY)
++        try:
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++    except OSError:
++        pass
++
++
+ def salvar(caminho, dados):
+     caminho.parent.mkdir(parents=True, exist_ok=True)
+     with tempfile.NamedTemporaryFile("w", dir=caminho.parent, encoding="utf-8",
+@@ -73,8 +86,11 @@
+         temporario = Path(arquivo.name)
+         try:
+             json.dump(dados, arquivo, ensure_ascii=False, indent=2)
++            arquivo.flush()
++            os.fsync(arquivo.fileno())
+             arquivo.close()
+             temporario.replace(caminho)
++            sincronizar_diretorio(caminho.parent)
+         finally:
+             temporario.unlink(missing_ok=True)
+ 
+@@ -240,6 +256,7 @@
+         "ia_resumo": dict(contagem_ia),
+         "total_materiais": sum(contagem.values()),
+         "ultimo_ciclo": ler(pasta / ("ciclo-" + sha + ".json"), {}),
++        "retomada_ciclo": ler(pasta / ("retomada-ciclo-" + sha + ".json"), {}),
+         "retentativas_automaticas": ler(pasta / ("retentativa-" + sha + ".json"), {}),
+     }
+ 
+@@ -720,6 +737,8 @@
+                     or agora < fila.get("nao_antes", float("inf"))
+                     or p != controle_lote(raiz, origem) / ("retentativa-" + sha + ".json")):
+                 continue
++            if ciclo_tem_autorizacao(raiz, origem, sha):
++                continue
+             atual = estado(raiz, origem)
+             if atual.get("sha") != sha or atual.get("motivo_bloqueio"):
+                 continue
+@@ -754,14 +773,20 @@
+     print("Retentativa de IA concluída; nenhum cadastro realizado em segundo plano.", flush=True)
+ 
+ 
+-def processar_lote(raiz, origem, *, escopo="nenhum"):
++def processar_lote(raiz, origem, *, escopo="nenhum", sha_autorizado=None, reutilizar_validacao=False, agendar_ia_legada=True):
+     """Validar, enviar os aptos antes da IA e reavaliar novas aprovações."""
+     if escopo not in ("nenhum", "todos", "documentos", "livros"):
+         raise ValueError("Escopo de processamento inválido.")
+     print("Etapa 1/4 · Validação", flush=True)
+-    validar_lote(raiz, origem)
+-    atual = estado(raiz, origem)
++    atual = estado(raiz, origem) if reutilizar_validacao else {}
++    if not (reutilizar_validacao and atual.get("sha") == sha_autorizado and not atual.get("motivo_bloqueio")):
++        validar_lote(raiz, origem)
++        atual = estado(raiz, origem)
++    else:
++        print("Validação existente da revisão autorizada reaproveitada.", flush=True)
+     sha = atual["sha"]
++    if sha_autorizado is not None and sha != sha_autorizado:
++        raise RevisaoAlterada("Manifesto diferente da revisão autorizada.")
+     if motivo := atual.get("motivo_bloqueio"):
+         raise ValueError(motivo)
+     antes = ler(arquivo_envio(raiz, origem, sha), {}).get("itens", {})
+@@ -770,7 +795,7 @@
+     def conferir_revisao():
+         corrente = estado(raiz, origem)
+         if corrente["sha"] != sha or corrente.get("motivo_bloqueio"):
+-            raise ValueError("A revisão mudou ou está bloqueada. Nenhum envio automático adicional.")
++            raise RevisaoAlterada("A revisão mudou ou está bloqueada. Nenhum envio automático adicional.")
+         return corrente
+ 
+     def registrar(etapa, situacao, corrente):
+@@ -808,7 +833,8 @@
+         if tem_ia:
+             analisar_pendencias(raiz, origem, sha)
+         atual = conferir_revisao()
+-        agendar_retentativas(raiz, origem, atual)
++        if agendar_ia_legada:
++            agendar_retentativas(raiz, origem, atual)
+         etapa = "aptos_promovidos"
+         print("Etapa 4/4 · Novos aptos e exceções", flush=True)
+         if escopo != "nenhum" and tem_ia:
+@@ -826,9 +852,157 @@
+     print(json.dumps(resumo, ensure_ascii=False), flush=True)
+ 
+ 
++# Retomada do ciclo: autorização local por revisão e escopo, não confundir
++# com filas antigas de IA exclusivamente. Nenhuma autorização legada é migrada.
++MAX_RODADAS_CICLO = 6
++PAUSA_QUEDA_CICLO = 90
++ESCOPOS_CICLO = ("nenhum", "todos", "documentos", "livros")
++ESTADOS_RETOMAVEIS = ("pendente", "em_execucao", "aguardando", "aguardando_ia")
++
++
++class RevisaoAlterada(ValueError):
++    pass
++
++
++def manifesto_atual_sha(origem):
++    lote = via.OrigemLocal(origem) if origem.startswith("/") else via.OrigemRclone(origem)
++    return hashlib.sha256(lote.manifesto()).hexdigest()
++
++
++def arquivo_retomada_ciclo(raiz, origem, sha):
++    return controle_lote(raiz, origem) / ("retomada-ciclo-" + via.digest(sha) + ".json")
++
++
++def fila_ciclo_valida(raiz, origem, sha, fila):
++    return (isinstance(fila, dict) and fila.get("contrato") == "ciclo-retomavel-v1"
++            and fila.get("origem") == origem and fila.get("sha") == sha
++            and fila.get("escopo") in ESCOPOS_CICLO
++            and fila.get("autoriza_envio") is (fila.get("escopo") != "nenhum")
++            and fila.get("estado") in (*ESTADOS_RETOMAVEIS, "concluido", "bloqueado", "pausado", "limite")
++            and type(fila.get("rodadas")) is int and 0 <= fila["rodadas"] <= MAX_RODADAS_CICLO
++            and type(fila.get("nao_antes")) in (int, float) and 0 <= fila["nao_antes"] < 10**11)
++
++
++def ciclo_tem_autorizacao(raiz, origem, sha):
++    # Um ciclo novo substitui somente a programação antiga de IA desta revisão.
++    # Mesmo concluído/pausado, não reativa autorização anterior por acidente.
++    p = arquivo_retomada_ciclo(raiz, origem, sha)
++    if p.is_symlink() or p.parent.is_symlink():
++        return True
++    return p.is_file()
++
++
++def proximo_ciclo(raiz, *, agora=None, ia_ativa=True):
++    """Somente leitura. O trabalhador adquire a trava antes de qualquer envio."""
++    agora = time.time() if agora is None else agora
++    pasta = pasta_controle(raiz)
++    if pasta.is_symlink():
++        return None
++    candidatos = []
++    for p in pasta.glob("*/retomada-ciclo-*.json"):
++        try:
++            if p.is_symlink() or p.parent.is_symlink():
++                continue
++            fila = ler(p, {})
++            origem, sha = normalizar_origem(fila["origem"]), via.digest(fila["sha"])
++            if p != arquivo_retomada_ciclo(raiz, origem, sha) or not fila_ciclo_valida(raiz, origem, sha, fila):
++                continue
++            if (fila["estado"] not in ESTADOS_RETOMAVEIS or fila["rodadas"] >= MAX_RODADAS_CICLO
++                    or agora < fila["nao_antes"] or (fila["estado"] == "aguardando_ia" and not ia_ativa)):
++                continue
++            candidatos.append((fila["nao_antes"], origem, sha))
++        except (KeyError, ValueError, TypeError, OSError):
++            continue
++    if candidatos:
++        _, origem, sha = min(candidatos)
++        return origem, sha
++    return None
++
++
++def autorizar_ciclo(raiz, origem, escopo, sha_selecionado=None):
++    """Chamado somente após confirmação do operador, sob a trava local."""
++    origem = normalizar_origem(origem)
++    if escopo not in ESCOPOS_CICLO:
++        raise ValueError("Escopo de ciclo inválido.")
++    sha = manifesto_atual_sha(origem)
++    if sha_selecionado is not None and via.digest(sha_selecionado) != sha:
++        raise RevisaoAlterada("A revisão selecionada mudou; confirme novamente.")
++    p = arquivo_retomada_ciclo(raiz, origem, sha)
++    if p.is_symlink() or p.parent.is_symlink():
++        raise ValueError("Trilha de retomada indireta não autorizada.")
++    anterior = ler(p, {})
++    historico = list(anterior.get("historico_autorizacoes", []))
++    if anterior:
++        historico.append({k:v for k,v in anterior.items() if k != "historico_autorizacoes"})
++    agora = time.time()
++    fila = {"contrato":"ciclo-retomavel-v1", "origem":origem, "sha":sha, "escopo":escopo,
++            "autoriza_envio":escopo != "nenhum", "estado":"pendente", "rodadas":0,
++            "nao_antes":agora, "autorizado_em":agora, "historico_autorizacoes":historico}
++    salvar(p, fila)
++    return sha
++
++
++def pausar_ciclo(raiz, origem, sha):
++    p = arquivo_retomada_ciclo(raiz, origem, sha)
++    if p.is_symlink() or p.parent.is_symlink():
++        raise ValueError("Trilha de retomada indireta não autorizada.")
++    fila = ler(p, {})
++    if not fila_ciclo_valida(raiz, origem, sha, fila):
++        raise ValueError("Não existe autorização de retomada para esta revisão.")
++    salvar(p, {**fila, "estado":"pausado", "pausado_em":time.time()})
++
++
++def executar_ciclo_autorizado(raiz, origem, sha, *, inicial=False):
++    """Executa sob a trava local; reinício não altera escopo nem repete confirmados."""
++    origem = normalizar_origem(origem)
++    sha = via.digest(sha)
++    p = arquivo_retomada_ciclo(raiz, origem, sha)
++    if p.is_symlink() or p.parent.is_symlink():
++        raise ValueError("Trilha de retomada indireta não autorizada.")
++    fila = ler(p, {})
++    agora = time.time()
++    if (not fila_ciclo_valida(raiz, origem, sha, fila)
++            or fila["estado"] not in ESTADOS_RETOMAVEIS or fila["rodadas"] >= MAX_RODADAS_CICLO
++            or agora < fila["nao_antes"]):
++        raise ValueError("Ciclo não autorizado, pausado ou ainda em espera.")
++    # Persistir a tentativa antes da primeira operação, inclusive leitura remota.
++    # Uma queda abrupta deixa em_execucao e o relógio da próxima retomada.
++    fila.update(estado="em_execucao", rodadas=fila["rodadas"]+1,
++                nao_antes=agora+PAUSA_QUEDA_CICLO, iniciado_em=agora)
++    salvar(p, fila)
++    try:
++        if manifesto_atual_sha(origem) != sha:
++            raise RevisaoAlterada("Manifesto alterado; a autorização antiga não serve para a nova revisão.")
++        processar_lote(raiz, origem, escopo=fila["escopo"], sha_autorizado=sha,
++                      reutilizar_validacao=not inicial, agendar_ia_legada=False)
++        atual = estado(raiz, origem)
++        if atual.get("sha") != sha or atual.get("motivo_bloqueio"):
++            raise RevisaoAlterada("Revisão alterada ou bloqueada.")
++        import consultar_claude
++        ia = consultar_claude.status()
++        proximas = [i["ia_status"].get("proxima_em", time.time()+PAUSA_IA)
++                    for i in atual.get("pendencias", []) if i.get("ia_elegivel")
++                    and i.get("ia_status", {}).get("estado") in ("nova", "retentar", "aguardar")]
++        if proximas and ia.get("ativo") and ia.get("cli_disponivel"):
++            fila.update(estado="aguardando_ia" if fila["rodadas"] < MAX_RODADAS_CICLO else "limite",
++                        nao_antes=max(time.time()+PAUSA_IA, min(proximas)))
++        else:
++            fila.update(estado="concluido", concluido_em=time.time())
++        salvar(p, fila)
++        print("Retomada persistida · " + fila["estado"] + " · escopo " + fila["escopo"], flush=True)
++    except RevisaoAlterada:
++        salvar(p, {**fila, "estado":"bloqueado", "motivo":"revisao_alterada"})
++        raise
++    except Exception:
++        salvar(p, {**fila, "estado":"aguardando" if fila["rodadas"] < MAX_RODADAS_CICLO else "limite",
++                   "nao_antes":time.time()+min(PAUSA_QUEDA_CICLO * 2**(fila["rodadas"]-1), PAUSA_IA),
++                   "motivo":"interrupcao"})
++        raise
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument("acao", choices=("validar", "enviar", "rever", "vincular", "ia", "ia_lote", "ia_retomar", "processar"))
++    parser.add_argument("acao", choices=("validar", "enviar", "rever", "vincular", "ia", "ia_lote", "ia_retomar", "processar", "ciclo_retomar", "ciclo_pausar"))
+     parser.add_argument("--raiz", type=Path, required=True)
+     parser.add_argument("--origem", required=True)
+     parser.add_argument("--sha")
+@@ -844,7 +1018,12 @@
+             if args.acao == "validar":
+                 validar_lote(args.raiz, origem)
+             elif args.acao == "processar":
+-                processar_lote(args.raiz, origem, escopo=args.escopo or "nenhum")
++                sha = autorizar_ciclo(args.raiz, origem, args.escopo or "nenhum", args.sha)
++                executar_ciclo_autorizado(args.raiz, origem, sha, inicial=True)
++            elif args.acao == "ciclo_retomar":
++                executar_ciclo_autorizado(args.raiz, origem, args.sha)
++            elif args.acao == "ciclo_pausar":
++                pausar_ciclo(args.raiz, origem, via.digest(args.sha))
+             elif args.acao == "vincular":
+                 vincular(args.raiz, origem, args.sha, args.tombo, args.id_remoto, args.motivo)
+             elif args.acao == "ia":
+--- a/99-FERRAMENTAS/biblio_app_visual.py
++++ b/99-FERRAMENTAS/biblio_app_visual.py
+@@ -256,6 +256,8 @@
+         <p id="expressaModo" class="lote-contexto">Modo selecionado: só preparar, sem cadastro.</p>
+         <div id="expressaCartoes" class="stats lote-stats" hidden></div>
+         <p id="expressaUltimoCiclo" class="lote-contexto" hidden></p>
++        <p id="expressaRetomada" class="muted" hidden></p>
++        <button id="expressaPausarCiclo" class="secondary" onclick="iniciarExpressa('ciclo_pausar', loteExpressa, resumoExpressa.sha)" hidden>pausar retomada deste lote</button>
+         <p id="expressaIAResumo" class="muted" hidden></p>
+         <p id="expressaResumo" role="status" class="muted">Selecione um lote preparado para validar.</p>
+         <details id="expressaDetalhesTipos" hidden><summary>Contagem por tipo e conferência na API</summary><p id="expressaTipos"></p></details>
+@@ -542,6 +544,8 @@
+   $('expressaPendencias').hidden = true;
+   $('expressaCartoes').hidden = true;
+   $('expressaUltimoCiclo').hidden = true;
++  $('expressaRetomada').hidden = true;
++  $('expressaPausarCiclo').hidden = true;
+   $('expressaIAResumo').hidden = true;
+   $('expressaDetalhesTipos').hidden = true;
+   if (!origem) {
+@@ -569,6 +573,7 @@
+     $('expressaRever').disabled = jobOcupado || !!d.motivo_bloqueio;
+     $('expressaIALote').hidden = !(d.pendencias || []).some(i => i.ia_elegivel && i.ia_status?.elegivel_agora);
+     $('expressaIALote').disabled = jobOcupado || !!d.motivo_bloqueio;
++  $('expressaPausarCiclo').disabled=jobOcupado;
+     renderizarPendenciasExpressa(d.pendencias || [], origem, d.sha);
+     $('expressaRelatorio').href = '/api/via-expressa' + consulta + '&relatorio=validacao';
+     $('expressaRelatorio').hidden = false;
+@@ -608,11 +613,17 @@
+   const estadosCiclo={em_andamento:'em andamento', interrompido:'interrompido', concluido:'concluído'};
+   const etapasCiclo={aptos_iniciais:'envio dos aptos iniciais', aptos_iniciais_concluidos:'aptos iniciais enviados', ia:'análise IA', aptos_promovidos:'envio dos novos aptos', concluido:'finalizado'};
+   $('expressaUltimoCiclo').textContent=ultimo.estado ? `Ciclo ${estadosCiclo[ultimo.estado] || ultimo.estado}: ${nomesEscopo[ultimo.escopo] || ultimo.escopo}${etapasCiclo[ultimo.etapa] ? ' · '+etapasCiclo[ultimo.etapa] : ''}; ${ultimo.novos_cadastros || 0} novos cadastros. ${ultimo.estado==='interrompido' ? 'Ao retomar, confirmados não serão reenviados.' : 'Conclusão do ciclo não equivale à conclusão do lote.'}` : '';
++  const retomada=d.retomada_ciclo || {};
++  $('expressaRetomada').hidden=!retomada.estado;
++  const estadosRetomada={pendente:'autorizada',em_execucao:'em execução ou aguardando recuperação',aguardando:'aguardando retomada',aguardando_ia:'aguardando cota/IA',concluido:'concluída',bloqueado:'revisão alterada — exige autorização',pausado:'pausada',limite:'limite de retomadas'};
++  $('expressaRetomada').textContent=retomada.estado ? `Retomada automática: ${estadosRetomada[retomada.estado] || retomada.estado} · ${nomesEscopo[retomada.escopo] || retomada.escopo} · ${retomada.rodadas || 0} tentativa(s).` : '';
++  $('expressaPausarCiclo').hidden=!['pendente','em_execucao','aguardando','aguardando_ia'].includes(retomada.estado);
++  $('expressaPausarCiclo').disabled=jobOcupado;
+   const ia=d.ia_resumo || {};
+   $('expressaIAResumo').hidden=!Object.values(ia).some(Boolean);
+   const espera=(ia.aguardar || 0)+(ia.retentar || 0), bloqueios=(ia.bloqueada || 0)+(ia.limite || 0);
+   $('expressaIAResumo').textContent=`IA: ${ia.nova || 0} sem análise; ${ia.analisada || 0} analisadas ainda pendentes; ${espera} aguardando retentativa; ${bloqueios} bloqueadas/limite.`+
+-    (espera && d.retentativas_automaticas?.estado==='aguardando' ? ' Retentativas agendadas quando o motor estiver ocioso; sem cadastro em segundo plano.' : '');
++    (espera && d.retentativas_automaticas?.estado==='aguardando' ? ' Retentativas legadas agendadas quando o motor estiver ocioso; sem cadastro em segundo plano.' : '');
+   const partes=Object.entries(d.por_tipo || {}).map(([tipo,n])=>
+     `${tipo}: ${n.cadastrado || 0} confirmados, ${(n.apto || 0)+(n.apto_material || 0)} aptos, ${(n.revisar || 0)+(n.outro_tipo || 0)} em revisão/encaminhamento, ${n.correspondencia || 0} correspondências`);
+   const c=d.conferencias_tipo || {};
+@@ -762,11 +773,11 @@
+   const descricao = seletor.selectedOptions[0].textContent;
+   abrirModal({
+     titulo:'Processar lote completo?',
+-    texto: `${origem.split('/').pop()} · ${descricao}. Validar e enviar primeiro os aptos (se houver escopo de envio), analisar as pendências e depois enviar novos aptos neste ciclo. Autoriza retentativas limitadas da IA em segundo plano, sem novos cadastros fora deste ciclo.`,
++    texto: `${origem.split('/').pop()} · ${descricao}. Validar e enviar primeiro os aptos (se houver escopo de envio), analisar as pendências e depois enviar novos aptos neste ciclo. Autoriza retomadas limitadas após interrupção e análise IA, inclusive envio apenas dos aptos no mesmo escopo e revisão. Pode pausar retomadas na tela do lote.`,
+     alerta: escopo === 'nenhum' ? 'Não cadastra nenhum material.' :
+       'Autoriza cadastro real apenas dos itens aptos no escopo escolhido. Correspondências ambíguas, confirmados e pendências não resolvidas ficam preservados.',
+     confirmarTexto: escopo === 'nenhum' ? 'Processar sem enviar' : 'Processar e enviar aptos',
+-    acao:()=>iniciarExpressa('processar', origem, undefined, {escopo})
++    acao:()=>iniciarExpressa('processar', origem, resumoExpressa.sha || undefined, {escopo})
+   });
+ }
+ function confirmarExpressa(){
+@@ -1199,7 +1210,7 @@
+                 expressa.salvar(caminho, {**expressa.ler(caminho, {}), "catalogo": catalogo})
+                 self._json({"job_id": job.id})
+                 return
+-            if acao not in ("validar", "enviar", "rever", "vincular", "ia", "ia_lote", "processar"):
++            if acao not in ("validar", "enviar", "rever", "vincular", "ia", "ia_lote", "processar", "ciclo_pausar"):
+                 raise ValueError("Ação da Via Expressa desconhecida")
+             origem = expressa.normalizar_origem(dados.get("origem"))
+             comando = svc.python_cmd("via_expressa_envio.py", acao, "--raiz", str(self.raiz),
+@@ -1207,13 +1218,15 @@
+             titulos = {"validar": "Validação", "enviar": "Envio",
+                        "rever": "Reavaliação de correspondências", "vincular": "Vínculo com catálogo",
+                        "ia": "Análise bibliográfica com IA", "ia_lote": "Análise do lote com IA",
+-                       "processar": "Ciclo automático"}
++                       "processar": "Ciclo automático", "ciclo_pausar": "Pausar retomada"}
+             titulo = "Via Expressa · " + titulos[acao] + " · " + origem.rsplit("/", 1)[-1]
+             escopo = dados.get("escopo", "nenhum" if acao == "processar" else "todos")
+             if acao in ("processar", "enviar"):
+                 if escopo not in ("todos", "documentos", "livros") and not (acao == "processar" and escopo == "nenhum"):
+                     raise ValueError("Escopo de envio inválido.")
+                 comando.extend(["--escopo", escopo])
++            if acao == "processar" and dados.get("sha"):
++                comando.extend(["--sha", expressa.via.digest(dados["sha"])])
+             if acao not in ("validar", "processar"):
+                 sha = expressa.via.digest(dados.get("sha"))
+                 estado = expressa.estado(self.raiz, origem)
+@@ -1394,6 +1407,26 @@
+         f"Porta fixa {inicial} ocupada; usando porta livre {alternativa}.",
+         flush=True)
+     return alternativa, False
++
++
++def executar_retomada_ciclo(raiz):
++    """Retoma unicamente autorizações persistidas pelo ciclo 0.2.7."""
++    job = svc.JOBS.ultimo()
++    if job and job.estado == "rodando":
++        return False
++    ia = consultar_claude.status()
++    proxima = expressa.proximo_ciclo(raiz, ia_ativa=bool(ia.get("ativo") and ia.get("cli_disponivel")))
++    if not proxima:
++        return False
++    origem, sha = proxima
++    titulo = "Via Expressa · Retomada automática autorizada · " + origem.rsplit("/", 1)[-1]
++    cmd = svc.python_cmd("via_expressa_envio.py", "ciclo_retomar", "--raiz", str(raiz),
++                         "--origem", origem, "--sha", sha)
++    try:
++        svc.JOBS.iniciar(titulo, [svc.Etapa(titulo, cmd)], exclusivo=True)
++        return True
++    except RuntimeError:
++        return False
+ 
+ 
+ def executar_retentativa_automatica(raiz):
+@@ -1461,7 +1494,7 @@
+ def monitorar_retentativas(raiz, parar):
+     while not parar.wait(60):
+         try:
+-            if not executar_retentativa_automatica(raiz):
++            if not executar_retomada_ciclo(raiz) and not executar_retentativa_automatica(raiz):
+                 executar_varredura_incremental(raiz)
+         except (OSError, ValueError, RuntimeError, KeyError):
+             # A fila permanece no disco. Não imprimir fichas ou credenciais.
+--- a/99-FERRAMENTAS/test_via_expressa.py
++++ b/99-FERRAMENTAS/test_via_expressa.py
+@@ -482,6 +482,19 @@
+         self.assertEqual(0, estado["pendentes"])
+         self.assertEqual({"cadastrado": 1}, estado["enviados"])
+ 
++    def test_retomada_nao_reenvia_tentativa_remota_incerta(self):
++        raiz, origem, sha = self._configurar_envio()
++        digest = self.ficha["hash_pdf_preparado"]
++        arquivo = raiz / "_controle" / "envios-api.json"
++        envio.salvar(arquivo, {"envios": {digest: {"estado": "enviando"}}})
++        antes = arquivo.read_bytes()
++        api = unittest.mock.MagicMock()
++        with patch("via_expressa.carregar_motor", return_value=api), patch.object(envio, "cadastrar") as cadastrar:
++            envio.enviar_lote(raiz, origem, sha)
++            cadastrar.assert_not_called()
++        self.assertEqual(antes, arquivo.read_bytes())
++        self.assertEqual({"revisar": 1}, envio.estado(raiz, origem)["enviados"])
++
+     def test_diario_oficial_impede_novo_cadastro_apos_validacao(self):
+         raiz, origem, sha = self._configurar_envio()
+         digest = self.ficha["hash_pdf_preparado"]
+--- a/99-FERRAMENTAS/enviar-livro-api.py
++++ b/99-FERRAMENTAS/enviar-livro-api.py
+@@ -154,10 +154,27 @@
+ def salvar_json(destino, dados):
+     destino = pathlib.Path(destino)
+     destino.parent.mkdir(parents=True, exist_ok=True)
+-    tmp = destino.with_name(destino.name + ".tmp")
+-    tmp.write_text(json.dumps(dados, ensure_ascii=False, indent=2),
+-                   encoding="utf-8")
+-    os.replace(tmp, destino)
++    # Diário de envio durável: gravar e sincronizar antes do POST remoto.
++    # A substituição permanece atômica; um registro incerto nunca é reenviado.
++    with tempfile.NamedTemporaryFile("w", dir=destino.parent, encoding="utf-8",
++                                     delete=False) as arquivo:
++        tmp = pathlib.Path(arquivo.name)
++        try:
++            json.dump(dados, arquivo, ensure_ascii=False, indent=2)
++            arquivo.flush()
++            os.fsync(arquivo.fileno())
++            arquivo.close()
++            os.replace(tmp, destino)
++            try:
++                fd = os.open(destino.parent, os.O_RDONLY)
++                try:
++                    os.fsync(fd)
++                finally:
++                    os.close(fd)
++            except OSError:
++                pass
++        finally:
++            tmp.unlink(missing_ok=True)
+ 
+ 
+ def caminho_local(valor, ficha):
+--- a/99-FERRAMENTAS/app-versao.json
++++ b/99-FERRAMENTAS/app-versao.json
+@@ -1 +1 @@
+-{"versao_app": "0.2.6"}
++{"versao_app": "0.2.7"}
+--- /dev/null
++++ b/99-FERRAMENTAS/test_v027_retomada.py
+@@ -0,0 +1,138 @@
++"""Testes sem rede, sem IA real e sem acervo do operador."""
++import json
++import pathlib
++import subprocess
++import sys
++import tempfile
++import time
++import unittest
++from unittest.mock import Mock, patch
++
++import consultar_claude
++import via_expressa as via
++import via_expressa_envio as fluxo
++import biblio_app_visual as app
++
++
++class RetomadaCicloTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.raiz = pathlib.Path(self.tmp.name).resolve() / "livros"
++        self.raiz.mkdir()
++        self.lote = self.raiz.parent / "LoteTeste"
++        self.lote.mkdir()
++        self.origem = str(self.lote)
++        (self.lote / via.MANIFESTO).write_text('{"fixture":true}')
++        self.sha = fluxo.manifesto_atual_sha(self.origem)
++        self.path = fluxo.arquivo_retomada_ciclo(self.raiz, self.origem, self.sha)
++        self.atual = {"sha": self.sha, "motivo_bloqueio": "", "pendencias": []}
++
++    def liberar(self):
++        fila = fluxo.ler(self.path)
++        fila["nao_antes"] = time.time() - 1
++        fluxo.salvar(self.path, fila)
++
++    def test_queda_abrupta_de_processo_e_reinicio_da_mesma_autorizacao(self):
++        fluxo.autorizar_ciclo(self.raiz, self.origem, "documentos", self.sha)
++        # Subprocesso real termina sem finally, como queda de energia/processo.
++        codigo = """
++import os,sys
++from pathlib import Path
++from unittest.mock import patch
++import via_expressa_envio as e
++raiz,origem,sha=Path(sys.argv[1]),sys.argv[2],sys.argv[3]
++def simular_queda(*a,**k):
++    e.salvar(raiz/'_controle'/'envios-api.json',{'envios':{'fixture':{'estado':'cadastrado','id_remoto':123}}})
++    os._exit(75)
++with patch.object(e,'processar_lote',side_effect=simular_queda):
++    e.executar_ciclo_autorizado(raiz,origem,sha,inicial=True)
++"""
++        p = subprocess.run([sys.executable, "-B", "-c", codigo, str(self.raiz), self.origem, self.sha],
++                           cwd=pathlib.Path(fluxo.__file__).parent, capture_output=True, timeout=30)
++        self.assertEqual(p.returncode, 75, p.stderr)
++        fila = fluxo.ler(self.path)
++        self.assertEqual(fila["estado"], "em_execucao")
++        self.assertEqual(fila["rodadas"], 1)
++        self.assertIsNone(fluxo.proximo_ciclo(self.raiz))
++        self.liberar()
++        self.assertEqual(fluxo.proximo_ciclo(self.raiz), (self.origem, self.sha))
++        diario = self.raiz/"_controle"/"envios-api.json"
++        antes = diario.read_bytes()
++        with patch.object(fluxo, "processar_lote") as ciclo,              patch.object(fluxo, "estado", return_value=self.atual),              patch.object(consultar_claude, "status", return_value={"ativo":False}):
++            fluxo.executar_ciclo_autorizado(self.raiz, self.origem, self.sha)
++        ciclo.assert_called_once_with(self.raiz, self.origem, escopo="documentos",
++            sha_autorizado=self.sha, reutilizar_validacao=True, agendar_ia_legada=False)
++        self.assertEqual(antes, diario.read_bytes())
++        self.assertEqual(fluxo.ler(self.path)["estado"], "concluido")
++        self.assertEqual(fluxo.ler(self.path)["rodadas"], 2)
++
++    def test_nunca_adota_revisao_diferente(self):
++        fluxo.autorizar_ciclo(self.raiz, self.origem, "todos")
++        (self.lote/via.MANIFESTO).write_text('{"fixture":false}')
++        with patch.object(fluxo, "processar_lote") as ciclo:
++            with self.assertRaises(fluxo.RevisaoAlterada):
++                fluxo.executar_ciclo_autorizado(self.raiz, self.origem, self.sha)
++            ciclo.assert_not_called()
++        self.assertEqual(fluxo.ler(self.path)["estado"], "bloqueado")
++        self.assertIsNone(fluxo.proximo_ciclo(self.raiz))
++        with self.assertRaises(fluxo.RevisaoAlterada):
++            fluxo.autorizar_ciclo(self.raiz, self.origem, "todos", self.sha)
++
++    def test_sem_envio_na_autorizacao_e_pausa_preservam_historico(self):
++        fluxo.autorizar_ciclo(self.raiz, self.origem, "todos")
++        fluxo.pausar_ciclo(self.raiz, self.origem, self.sha)
++        self.assertIsNone(fluxo.proximo_ciclo(self.raiz))
++        fluxo.autorizar_ciclo(self.raiz, self.origem, "nenhum", self.sha)
++        fila = fluxo.ler(self.path)
++        self.assertFalse(fila["autoriza_envio"])
++        self.assertEqual(fila["historico_autorizacoes"][-1]["estado"], "pausado")
++        with patch.object(fluxo, "processar_lote") as ciclo,              patch.object(fluxo, "estado", return_value=self.atual),              patch.object(consultar_claude, "status", return_value={"ativo":False}):
++            fluxo.executar_ciclo_autorizado(self.raiz, self.origem, self.sha)
++        self.assertEqual(ciclo.call_args.kwargs["escopo"], "nenhum")
++
++    def test_espera_cota_e_retomada_nao_desrespeitam_pausa(self):
++        fluxo.autorizar_ciclo(self.raiz, self.origem, "livros")
++        atual = {**self.atual, "pendencias":[{"ia_elegivel":True,
++                  "ia_status":{"estado":"aguardar","proxima_em":time.time()+4000}}]}
++        with patch.object(fluxo,"processar_lote"), patch.object(fluxo,"estado",return_value=atual),              patch.object(consultar_claude,"status",return_value={"ativo":True,"cli_disponivel":True}):
++            fluxo.executar_ciclo_autorizado(self.raiz,self.origem,self.sha)
++        self.assertEqual(fluxo.ler(self.path)["estado"],"aguardando_ia")
++        self.assertGreater(fluxo.ler(self.path)["nao_antes"],time.time()+3900)
++        self.liberar()
++        self.assertIsNone(fluxo.proximo_ciclo(self.raiz, ia_ativa=False))
++        self.assertEqual(fluxo.proximo_ciclo(self.raiz, ia_ativa=True),(self.origem,self.sha))
++
++    def test_fila_legada_nao_vira_autorizacao_de_envio(self):
++        p=fluxo.controle_lote(self.raiz,self.origem)/("retentativa-"+self.sha+".json")
++        fluxo.salvar(p, {"origem":self.origem,"sha":self.sha,"somente_ia":True,"estado":"aguardando",
++                         "rodadas":0,"nao_antes":0})
++        self.assertIsNone(fluxo.proximo_ciclo(self.raiz))
++        self.assertFalse(self.path.exists())
++
++    def test_limite_de_retomadas_impede_loop(self):
++        fluxo.autorizar_ciclo(self.raiz,self.origem,"todos")
++        fila=fluxo.ler(self.path)
++        fila["rodadas"]=fluxo.MAX_RODADAS_CICLO
++        fluxo.salvar(self.path,fila)
++        self.assertIsNone(fluxo.proximo_ciclo(self.raiz))
++        with patch.object(fluxo,"processar_lote") as ciclo:
++            with self.assertRaises(ValueError):
++                fluxo.executar_ciclo_autorizado(self.raiz,self.origem,self.sha)
++            ciclo.assert_not_called()
++
++    def test_monitor_prioriza_retomada_e_respeita_job_ocupado(self):
++        fluxo.autorizar_ciclo(self.raiz,self.origem,"documentos")
++        with patch.object(app.svc.JOBS,"ultimo",return_value=Mock(estado="rodando")),              patch.object(app.svc.JOBS,"iniciar") as iniciar:
++            self.assertFalse(app.executar_retomada_ciclo(self.raiz))
++            iniciar.assert_not_called()
++        with patch.object(app.svc.JOBS,"ultimo",return_value=None),              patch.object(app.svc.JOBS,"iniciar") as iniciar,              patch.object(consultar_claude,"status",return_value={"ativo":False}):
++            self.assertTrue(app.executar_retomada_ciclo(self.raiz))
++            cmd=iniciar.call_args.args[1][0].comando
++            self.assertIn("ciclo_retomar",cmd)
++            self.assertIn(self.sha,cmd)
++            self.assertTrue(iniciar.call_args.kwargs["exclusivo"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/packaging/macos/BiblioPreparador.swift
++++ b/packaging/macos/BiblioPreparador.swift
+@@ -24,6 +24,10 @@
+     var window: NSWindow!
+     var webView: WKWebView!
+     var serverProcess: Process?
++    private var watchdog: Timer?
++    private var recuperandoServidor = false
++    private var encerrando = false
++    private var recuperacoesServidor = 0
+     var statusLabel: NSTextField!
+     var serverURL: URL?
+     var serverOutput = ""
+@@ -41,6 +45,8 @@
+     }
+ 
+     func applicationWillTerminate(_ notification: Notification) {
++        encerrando = true
++        watchdog?.invalidate()
+         if let process = serverProcess, process.isRunning {
+             process.terminate()
+         }
+@@ -127,12 +133,63 @@
+             DispatchQueue.main.async {
+                 self.statusLabel.stringValue = "Biblio Preparador"
+                 self.webView.load(URLRequest(url: url))
++                self.ativarWatchdog(tools: tools, livros: livros)
+             }
+         } catch {
+             log("erro: \(error.localizedDescription)")
+             DispatchQueue.main.async {
+                 self.statusLabel.stringValue = "Não foi possível abrir o Biblio Preparador"
+                 self.showError(error.localizedDescription)
++            }
++        }
++    }
++
++    // Recupera apenas o servidor filho que este aplicativo iniciou e que
++    // terminou. Nunca mata outro processo ou recopia ferramentas no meio
++    // de um ciclo. A fila persistente do Python retoma a revisão autorizada.
++    private func ativarWatchdog(tools: URL, livros: URL) {
++        watchdog?.invalidate()
++        watchdog = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
++            guard let self = self, !self.encerrando, !self.recuperandoServidor,
++                  let process = self.serverProcess, !process.isRunning else { return }
++            guard self.recuperacoesServidor < 3 else {
++                self.statusLabel.stringValue = "Motor interrompido; limite de reinícios. Reabra o app para retomar."
++                self.watchdog?.invalidate()
++                return
++            }
++            self.recuperandoServidor = true
++            self.recuperacoesServidor += 1
++            self.statusLabel.stringValue = "Motor interrompido; recuperando automaticamente…"
++            DispatchQueue.global(qos: .userInitiated).async {
++                do {
++                    var url = URL(string: "http://127.0.0.1:\(defaultPort)/")!
++                    if self.isBiblioAlive(port: defaultPort) {
++                        guard self.isCurrentEngine(tools: tools, port: defaultPort) else {
++                            throw AppError("Outro motor está ativo; não substituir.")
++                        }
++                    } else {
++                        let porta = try self.listeningPids(on: defaultPort).isEmpty ? defaultPort : 0
++                        let podeIniciar = DispatchQueue.main.sync { !self.encerrando }
++                        if !podeIniciar { return }
++                        try self.startServer(tools: tools, livros: livros, port: porta)
++                        url = try self.waitForServerURL(defaultPort: defaultPort, seconds: 25)
++                    }
++                    DispatchQueue.main.async {
++                        self.recuperandoServidor = false
++                        if !self.encerrando {
++                            self.statusLabel.stringValue = "Motor recuperado; retomando fila autorizada"
++                            self.webView.load(URLRequest(url: url))
++                        }
++                    }
++                } catch {
++                    log("recuperacao automatica falhou: \(error.localizedDescription)")
++                    DispatchQueue.main.async {
++                        self.recuperandoServidor = false
++                        if !self.encerrando {
++                            self.statusLabel.stringValue = "Recuperação pendente; próxima tentativa automática"
++                        }
++                    }
++                }
+             }
+         }
+     }
