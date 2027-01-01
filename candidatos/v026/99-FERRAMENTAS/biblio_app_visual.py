@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timedelta
 import tempfile
 import urllib.parse
 import urllib.request
@@ -1427,9 +1428,18 @@ def executar_varredura_incremental(raiz, *, agora=None):
     ultimo=auditoria.get("quando",0)
     diario=raiz/"_controle"/"envios-api.json"
     mudanca=diario.stat().st_mtime if diario.is_file() else 0
-    # Novos cadastros: janela de 30 minutos. Sem novidades, revisar pendências
-    # a cada seis horas para dar tempo ao backup do Catálogo.
-    if mudanca<=ultimo and agora<ultimo+21600:
+    # O Catálogo é populado diariamente às 03h. Dar três horas de margem,
+    # executar uma única vez após 06h (hora local), ou na próxima abertura.
+    # Não martelar o Drive antes do backup; a execução manual é independente.
+    local=datetime.fromtimestamp(agora).astimezone()
+    corte=local.replace(hour=6,minute=0,second=0,microsecond=0)
+    if local<corte:
+        corte-=timedelta(days=1)
+    if ultimo>=corte.timestamp():
+        return False
+    pendentes=any(r.get("pendentes",0)>0 or r.get("estado")=="erro"
+                  for r in auditoria.get("lotes",[]))
+    if ultimo and mudanca<=ultimo and not pendentes:
         return False
     origem=expressa.normalizar_origem(cfg.get("limpeza_base"))
     catalogo=expressa.normalizar_origem(cfg.get("limpeza_catalogo"))
