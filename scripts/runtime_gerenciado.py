@@ -148,7 +148,8 @@ def instalar(especificacao, canal, store, *, prova=None):
 def ambiente_execucao(root, home):
     path = [root / p for p in ("bin", "poppler/distribuicao/bin", "operacional/bin", "cli",
                               str(Path(EXECUTAVEIS["soffice"]).parent))]
-    env = {"HOME": str(home), "PATH": ":".join(map(str, path)) + ":/usr/bin:/bin:/usr/sbin:/sbin",
+    env = {"HOME": str(home), "TMPDIR": str(home),
+           "PATH": ":".join(map(str, path)) + ":/usr/bin:/bin:/usr/sbin:/sbin",
            "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
            "BIBLIO_RCLONE": str(root / EXECUTAVEIS["rclone"]),
            "BIBLIO_SOFFICE": str(root / EXECUTAVEIS["soffice"]),
