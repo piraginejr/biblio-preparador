@@ -21,3 +21,15 @@
 - Guardar o registro das conversas e decisões mais relevantes em `conversas/`, fora do pacote distribuído e do Git. Registrar o pedido do responsável e a resposta/resultado da etapa; marcar claramente se é transcrição oficial ou registro de sessão. Não incluir credenciais, dados de acervo ou logs privados na documentação versionada.
 - Preservar o motor anterior e as alterações locais antes de sincronizar; copiar apenas arquivos aprovados, verificar hashes e nunca apagar divergências para "igualar" destinos. Quando o Kingston ou Dropbox não puder receber arquivos, deixar um backup de entrega verificável na pasta de projeto e registrar pendência, sem simular sucesso. Confirmar GitHub, diretório do projeto, Dropbox e Kingston em cada entrega; preservar main, os dados operacionais, revisões e diários de envio.
 - Após confirmar commits remotos e hashes do pacote, gerar a entrega imutável com `scripts/revista_backup.py preparar` (informar os três SHA completos previamente conferidos). A rotina `scripts/revista_backup.py sincronizar` confere os ZIPs marcados e os copia sem sobrescrever destinos divergentes. O responsável pode ativar uma única vez o LaunchAgent em `scripts/ATIVAR_BACKUP_AUTOMATICO.command`, que retenta cópias pendentes a cada cinco minutos. Ver `scripts/README.md`. Não confundir cópia na pasta Dropbox com confirmação remota da nuvem.
+
+## Retenção automática de versões (01/01/2027)
+- Seguir `docs/POLITICA_RETENCAO_MOTOR.md`. Preservar ativo, dist, homologado,
+  candidatos não homologados e duas versões anteriores para rollback.
+- A rotina semanal do agente de backup aplica 30 dias de estabilidade
+  operacional publicada, restauração de ZIP e conferência de SHA-256 local,
+  Dropbox remoto e Kingston, quarentena por 30 dias e nova verificação
+  antes de retirar somente uma cópia redundante. Falha implica preservar.
+- Ao promover release operacional, registrar a prova de homologação e
+  publicação exigida pelo contrato da política; nunca habilitar limpeza
+  só porque uma instalação ou teste sintético foi confirmado. Manter
+  configuração de destino privada e preservar todo o acervo e seus diários.

@@ -374,7 +374,18 @@ def main():
     if args.cmd == "registrar-contexto":
         print(registrar_continuidade(BACKUPS, CONTEXTO))
         return 0
-    return 0 if sincronizar(contexto=CONTEXTO) else 2
+    sucesso = sincronizar(contexto=CONTEXTO)
+    # O LaunchAgent já autorizado chama este comando a cada cinco minutos.
+    # A retenção tem cadência semanal própria e não impede a replicação.
+    try:
+        import revista_retencao
+        r = revista_retencao.run()
+        print(json.dumps({"retencao": r.get("estado"), "motivo": r.get("motivo")}, ensure_ascii=False))
+    except Exception as exc:
+        gravar_recibo(BACKUPS / "recibos", "retencao-erro.json",
+                      {"estado": "pendente", "motivo": str(exc)})
+        sucesso = False
+    return 0 if sucesso else 2
 
 
 if __name__ == "__main__":
