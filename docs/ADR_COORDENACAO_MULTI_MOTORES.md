@@ -57,3 +57,68 @@ de automação concorrente enquanto não homologar os conflitos e recuperação.
 - Centralização é pendência crítica de engenharia, não funcionalidade
   implementada. Confirmar hospedagem (servidor já autorizado ou serviço
   dedicado), custos, acesso e contrato da API antes de provisionar.
+
+## Complemento aprovado para desenho: fila cooperativa de limpeza por lote
+Solicitação do responsável: operadores trabalham cooperativamente com
+milhares de arquivos; cada operador precisa disparar a limpeza do lote uma
+única vez e o ambiente deve completar automaticamente quando a conferência
+do Catálogo estiver disponível. Regra PARA TODOS os lotes anteriores,
+atuais e futuros, documentos/livros/trabalhos acadêmicos/revistas/outros
+tipos cadastráveis e todos os motores Mac/Windows. Não depender de qual
+máquina enviou. Esta etapa é planejada, ainda não implementada em 0.2.6.
+
+### Autorização durável e execução
+1. No console, ação **Agendar limpeza deste lote** com resumo claro:
+   autoriza mover para a Lixeira do Google Drive somente os PDFs redundantes
+   da revisão escolhida que venham a ter cadastro oficialmente confirmado
+   e cópia idêntica no Catálogo. Uma única confirmação por lote; não pedir
+   nova confirmação individual ou quando o backup aparecer. Congelar a
+   seleção de tombo+revisão+SHA-256 e escopo; registrar autor, data, consentimento.
+   Não autoriza apagar Catálogo, fichas, capas, manifesto, recibos ou
+   versões/arquivos diferentes; não autoriza esvaziar a Lixeira.
+2. Serviço central persiste pedidos e itens com chave única
+   (origem/lote, tombo, SHA, revisão). Se o operador fechar o motor,
+   solicitação permanece. Vários operadores podem agendar lotes diferentes;
+   pedido duplicado é idempotente, com uma única limpeza. Exibir status
+   global, progresso e possibilidade de pausar/cancelar itens ainda não
+   movidos. Implementar perfil de quem autoriza e quem executa.
+3. Estados: aguardando cadastro confirmado, aguardando cópia, pronto para
+   verificar, verificando, prova completa, movendo/recibo gravado,
+   movimentado confirmado, bloqueado/alterado, cancelado, falha transitória.
+   Envio incerto/correspondência não confirmada não passa. Pendência sem
+   prova não é erro fatal e não bloqueia os demais. Duplicidades de
+   SHA só com prova oficial; igualdade de título jamais.
+4. Primeiro exame se o Catálogo já disponível; depois, a partir das 06h,
+   após rotinas encadeadas das 03h, serviço/único coordenador processa a
+   fila incremental. Indexar presença de pastas/IDs, consultar apenas os
+   novos ou pendentes. Cache é triagem; para move sempre confirmar cadastro,
+   mesmo SHA-256 integral no Catálogo e no PDF do lote, tamanho, ID de
+   objeto e revisão antes de gravação e releitura do recibo compartilhado.
+   Após confirmação do movimento via Drive Lixeira, fechar item; não
+   reprocessar os concluídos. Esperar o próximo ciclo em falta de cópia,
+   erro temporário, cota ou falta de rede; manter PDF original.
+5. Lease/fencing e exclusividade transacional (fila central) para evitar
+   que dois motores limpem/reprocessem o mesmo item. O serviço central
+   idealmente executa agendamento independente do Mac, ou escolhe um
+   coordenador confiável e admite failover. No estágio provisório 0.2.6,
+   única máquina coordenadora e varredura somente leitura. Não habilitar
+   limpeza destrutiva automática em várias instalações sem centralização.
+6. Manifesto/revisão alterados: reaproveitar autorização apenas de identidade
+   exatamente idêntica, com prova de equivalência e política explícita;
+   qualquer SHA/ID/conflito alterado permanece bloqueado para nova autorização
+   de revisão (nunca recriar PDF arquivado). Outra IA observa recibos de
+   limpeza para todos os lotes e consulta o Catálogo quando precisar do
+   PDF; não cadastra, não limpa, não duplica acervo.
+7. Diário central preserva metadados completos e decisões, com backup
+   incremental e auditoria. Registrar total autorizado, confirmados, sem
+   backup, limpos, bloqueados e economia de bytes. Medir esta automação
+   separadamente da taxa de correção bibliográfica.
+
+### Próximo ciclo de desenvolvimento
+Antes de implantação concorrente, verificar infraestrutura/API e submeter
+fila central + autorização persistente à homologação. Teste inicial com
+pequeno lote autorizado, duas instâncias concorrentes, cópia ausente que
+surge amanhã, interrupção após recibo e antes/depois da Lixeira, cancelamento,
+nova revisão, mesma SHA em outro lote, queda do coordenador, retomada sem
+duplicidade. Preservar 0.2.5 e candidata 0.2.6 já empacotada; apresentar
+próxima candidata com estratégia, não alegar que está operacional hoje.
