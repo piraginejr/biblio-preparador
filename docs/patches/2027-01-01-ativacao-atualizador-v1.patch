@@ -1,0 +1,374 @@
+--- a/scripts/atualizador_universal.py
++++ b/scripts/atualizador_universal.py
+@@ -121,8 +121,18 @@
+         raise ValueError("Compatibilidade de versões inválida")
+     if not isinstance(m.get("primeira_instalacao"), bool):
+         raise ValueError("Compatibilidade de primeira instalação não informada")
+-    if not all(re.fullmatch(r"[a-f0-9]{64}", m[k]) for k in ("motor_sha256","sha256")):
++    if not re.fullmatch(r"[a-f0-9]{64}", m["motor_sha256"]):
+         raise ValueError("Hash de motor inválido")
++    # Âncora = referência instalada e confirmada, nunca pacote instalável.
++    # Permite ativar o agente sem fingir que há uma release futura aprovada.
++    if m.get("tipo")=="ancora":
++        if sources or m["primeira_instalacao"] or any(k in m for k in ("arquivo","bytes","sha256")):
++            raise ValueError("Âncora não pode conter instalação")
++        if not re.fullmatch(r"[a-f0-9]{64}",m["executavel_sha256"]):
++            raise ValueError("Hash de executável inválido")
++        return m,None
++    if m.get("tipo","release")!="release" or not re.fullmatch(r"[a-f0-9]{64}",m["sha256"]):
++        raise ValueError("Tipo ou hash de pacote inválido")
+     name=m["arquivo"]
+     if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9._-]+\.zip", name):
+         raise ValueError("Nome de pacote inválido")
+@@ -347,6 +357,14 @@
+         with tempfile.TemporaryDirectory(dir=state,prefix="download-") as td:
+             staging=Path(td)
+             m,archive=signed_release(channel,key,fingerprint,staging,arch)
++            if m.get("tipo")=="ancora":
++                if old==m["versao"]:
++                    verify_motor(app/PACKAGE,m["motor_sha256"])
++                    verify_motor(active,m["motor_sha256"])
++                    if sha(app/"Contents/MacOS/BiblioPreparador")!=m["executavel_sha256"]:
++                        raise ValueError("Executável atual divergente da âncora")
++                    return {"estado":"ancora_verificada_sem_atualizacao","versao":old}
++                return {"estado":"aguardando_release_operacional","versao":old,"ancora":m["versao"]}
+             if old and version(old)>=version(m["versao"]):
+                 return {"estado":"atualizado_ou_mais_novo","versao":old}
+             if (old is None and not m["primeira_instalacao"]) or (old and old not in m["origens"]):
+@@ -445,6 +463,56 @@
+                 return receipt
+ 
+ 
++def register_agent(channel,key,fingerprint,app,support,state,python,home,*,runner=subprocess.run):
++    # Valida assinatura e âncora/release; nunca instala durante cadastro.
++    result=update(channel,key,fingerprint,app,support,state,python,apply=False)
++    if result["estado"] not in ("pacote_verificado_sem_instalacao","ancora_verificada_sem_atualizacao",
++                               "aguardando_release_operacional","atualizado_ou_mais_novo"):
++        raise RuntimeError("Canal não validado para cadastro: "+result["estado"])
++    agent_dir=home/"Library/LaunchAgents"
++    agent_dir.mkdir(parents=True,exist_ok=True)
++    entry=agent_dir/"br.org.pibcuritiba.biblio.atualizador.plist"
++    state.mkdir(mode=0o700,parents=True,exist_ok=True)
++    enrolled=state/"chave-publica.pem"
++    args=[str(python),"-B",str(state/Path(__file__).name),"automatico","--canal",
++          str(channel.resolve()),"--chave",str(enrolled),"--fingerprint",fingerprint,
++          "--python",str(python)]
++    label="br.org.pibcuritiba.biblio.atualizador"
++    plist={"Label":label,"ProgramArguments":args,"StartInterval":900,"RunAtLoad":True,
++           "StandardOutPath":str(state/"atualizador.log"),
++           "StandardErrorPath":str(state/"atualizador-erros.log")}
++    if entry.exists() and (entry.is_symlink() or plistlib.loads(entry.read_bytes())!=plist):
++        raise RuntimeError("Agente existente divergente; não substituir")
++    # Reexecução idempotente após falha de bootstrap; chave fixada nunca muda.
++    pairs=[(Path(__file__),state/Path(__file__).name),
++           (Path(base.__file__),state/Path(base.__file__).name),
++           (Path(__file__).with_name("preservar_memorias_biblio.py"),state/"preservar_memorias_biblio.py"),
++           (key,enrolled)]
++    with exclusive(state/"atualizador.lock"):
++        for src,dst in pairs:
++            if dst.exists():
++                if dst.is_symlink() or sha(src)!=sha(dst):
++                    raise RuntimeError("Componente cadastrado divergente: "+dst.name)
++            else:
++                with dst.open("xb") as out,src.open("rb") as inp:
++                    shutil.copyfileobj(inp,out)
++                dst.chmod(0o600)
++        if sha(enrolled)!=fingerprint:
++            raise RuntimeError("Chave cadastrada não confere")
++        if not entry.exists():
++            with entry.open("xb") as f: plistlib.dump(plist,f)
++            entry.chmod(0o600)
++    target="gui/"+str(os.getuid())+"/"+label
++    if runner(["/bin/launchctl","print",target],capture_output=True).returncode!=0:
++        runner(["/bin/launchctl","bootstrap","gui/"+str(os.getuid()),str(entry)],check=True)
++    runner(["/bin/launchctl","print",target],check=True,capture_output=True)
++    report={"estado":"agente_registrado_confirmado","canal":str(channel.resolve()),
++            "fingerprint_chave_publica":fingerprint,"intervalo_segundos":900,
++            "verificacao":result,"data":datetime.now().astimezone().isoformat()}
++    atomic_json(state/"ativacao.json",report)
++    return report
++
++
+ def main():
+     ap=argparse.ArgumentParser(description=__doc__)
+     ap.add_argument("acao",choices=["inventariar","conferir","instalar","automatico","recuperar","configurar"])
+@@ -484,34 +552,8 @@
+     if a.acao=="configurar":
+         if not all((a.canal,a.chave,a.fingerprint)):
+             ap.error("Informe canal operacional, chave pública e fingerprint confirmado")
+-        # Cadastro explícito, após validar um pacote assinado. Não instalar.
+-        result=update(a.canal,a.chave,a.fingerprint,app,support,state,a.python,apply=False)
+-        if result["estado"]!="pacote_verificado_sem_instalacao":
+-            raise RuntimeError("Cadastro exige uma release posterior verificada")
+-        agent_dir=home/"Library/LaunchAgents"
+-        agent_dir.mkdir(exist_ok=True)
+-        entry=agent_dir/"br.org.pibcuritiba.biblio.atualizador.plist"
+-        if entry.exists():
+-            raise RuntimeError("Agente existente; reconciliar antes de configurar")
+-        enrolled=state/"chave-publica.pem"
+-        if enrolled.exists():
+-            raise RuntimeError("Chave já cadastrada; não substituir")
+-        state.mkdir(mode=0o700,parents=True,exist_ok=True)
+-        for src in (Path(__file__),Path(base.__file__),Path(__file__).with_name("preservar_memorias_biblio.py")):
+-            shutil.copy2(src,state/src.name)
+-        shutil.copyfile(a.chave,enrolled)
+-        if sha(enrolled)!=a.fingerprint:
+-            raise ValueError("Chave mudou durante o cadastro")
+-        args=[str(a.python),"-B",str(state/Path(__file__).name),"automatico","--canal",
+-              str(a.canal.resolve()),"--chave",str(enrolled),"--fingerprint",a.fingerprint,
+-              "--python",str(a.python)]
+-        with entry.open("xb") as f:
+-            plistlib.dump({"Label":"br.org.pibcuritiba.biblio.atualizador","ProgramArguments":args,
+-                           "StartInterval":900,"RunAtLoad":True,
+-                           "StandardOutPath":str(state/"atualizador.log"),
+-                           "StandardErrorPath":str(state/"atualizador-erros.log")},f)
+-        subprocess.run(["/bin/launchctl","bootstrap","gui/"+str(os.getuid()),str(entry)],check=True)
+-        print("Agente cadastrado; verificações a cada 15 minutos, app fechado.")
++        result=register_agent(a.canal,a.chave,a.fingerprint,app,support,state,a.python,home)
++        print(json.dumps(result,ensure_ascii=False))
+         return
+     if not all((a.canal,a.chave,a.fingerprint)):
+         ap.error("Informe canal operacional, chave pública e fingerprint confirmado")
+--- a/scripts/test_atualizador_universal.py
++++ b/scripts/test_atualizador_universal.py
+@@ -179,6 +179,47 @@
+         v=plistlib.loads(info.read_bytes()); v["CFBundleShortVersionString"]="0.2.8"; info.write_bytes(plistlib.dumps(v))
+         self.assertEqual(self.run_update()["estado"],"atualizado_ou_mais_novo")
+         self.assertEqual(u.tree_hash(self.livros),self.before)
++    def set_anchor(self,installed=False):
++        if installed:
++            shutil.rmtree(self.app); shutil.copytree(self.new,self.app)
++            shutil.rmtree(self.active); shutil.copytree(self.new/u.PACKAGE,self.active)
++        for k in ("arquivo","bytes","sha256"): self.m.pop(k)
++        self.m.update(tipo="ancora",origens=[],primeira_instalacao=False,
++                      executavel_sha256=u.sha(self.new/"Contents/MacOS/BiblioPreparador"))
++        self.sign()
++    def test_ancora_validada_motor_atual(self):
++        self.set_anchor(installed=True)
++        self.assertEqual(self.run_update()["estado"],"ancora_verificada_sem_atualizacao")
++        self.assertEqual(u.tree_hash(self.livros),self.before)
++    def test_ancora_nao_instala_motor_antigo(self):
++        self.set_anchor()
++        self.assertEqual(self.run_update()["estado"],"aguardando_release_operacional")
++        self.assert_old()
++    def test_ancora_recusa_pacote(self):
++        self.set_anchor()
++        self.m["arquivo"]="release.zip"; self.sign()
++        with self.assertRaisesRegex(ValueError,"Âncora"): self.run_update()
++        self.assert_old()
++    def test_ancora_recusa_executavel_divergente(self):
++        self.set_anchor(installed=True)
++        exe=self.app/"Contents/MacOS/BiblioPreparador"; exe.write_text("alterado")
++        with self.assertRaisesRegex(ValueError,"Executável atual"): self.run_update()
++    def test_configuracao_ancorada_idempotente(self):
++        self.set_anchor(installed=True)
++        self.m["arquiteturas"]=[__import__("platform").machine()]; self.sign()
++        calls=[]
++        loaded=False
++        def fake_launchctl(args,**kwargs):
++            nonlocal loaded
++            calls.append(args)
++            if args[1]=="bootstrap": loaded=True
++            return subprocess.CompletedProcess(args,0 if loaded else 1)
++        for _ in range(2):
++            r=u.register_agent(self.channel,self.key,u.sha(self.key),self.app,self.support,
++                              self.state,Path(sys.executable),self.d/"home",runner=fake_launchctl)
++            self.assertEqual(r["estado"],"agente_registrado_confirmado")
++        self.assertEqual(sum(a[1]=="bootstrap" for a in calls),1)
++        self.assertEqual(u.tree_hash(self.livros),self.before)
+     def test_falha_de_saude_isolada(self):
+         def fail(*a): raise RuntimeError("saude")
+         with self.assertRaisesRegex(RuntimeError,"saude"): self.run_update(probe_fn=fail)
+--- /dev/null
++++ b/scripts/ativar_atualizador_biblio.py
+@@ -0,0 +1,113 @@
++#!/usr/bin/env python3
++"""Ativação única do atualizador após instalação real 0.2.7.
++Chave privada fica exclusivamente na área privada do publicador.
++Âncora assinada não permite instalar 0.2.7 em motor legado.
++"""
++import json
++import os
++import platform
++import subprocess
++import sys
++import tempfile
++import time
++from pathlib import Path
++import atualizador_universal as u
++import instalar_candidato_025 as base
++from instalar_candidato_027 import NEW, NEW_EXEC, NEW_RUNTIME
++
++
++def anchor(receipt, app, active, channel, private, key):
++    if (receipt.get("estado")!="instalacao_local_confirmada" or receipt.get("versao_app")!="0.2.7"
++            or receipt.get("motor_sha256")!=NEW or receipt.get("versao_motor")!=NEW_RUNTIME
++            or receipt.get("saude") is not True):
++        raise RuntimeError("Recibo homologação local 0.2.7 não confirmado")
++    h=base.health()
++    if h.get("versao_app")!="0.2.7" or h.get("versao_motor")!=NEW_RUNTIME or h.get("ok") is not True:
++        raise RuntimeError("Abra o 0.2.7 e aguarde a saúde confirmada")
++    if u.app_version(app)!="0.2.7" or u.sha(app/"Contents/MacOS/BiblioPreparador")!=NEW_EXEC:
++        raise RuntimeError("Aplicativo diverge do candidato 0.2.7")
++    u.verify_motor(app/u.PACKAGE,NEW)
++    u.verify_motor(active,NEW)
++    # Apenas cria em diretório inexistente; se canal já existe, verifica.
++    if channel.is_symlink():
++        raise ValueError("Canal não pode ser link")
++    if not channel.exists():
++        if not channel.parent.is_dir():
++            raise RuntimeError("Pasta Dropbox autorizada não localizada; não criar destino falso")
++        manifest={"formato":1,"canal":"operacional","tipo":"ancora","homologado":True,
++                  "plataforma":"macos","arquiteturas":[platform.machine()],
++                  "min_atualizador":1,"estrategia_dados":"preservar_sem_migracao",
++                  "versao":"0.2.7","origens":[],"primeira_instalacao":False,
++                  "motor_sha256":NEW,"executavel_sha256":NEW_EXEC}
++        with tempfile.TemporaryDirectory(dir=channel.parent,prefix=".biblio-canal-") as t:
++            stage=Path(t)/"canal"
++            stage.mkdir()
++            (stage/"release.json").write_text(json.dumps(manifest,indent=2)+"\n")
++            subprocess.run(["/usr/bin/openssl","dgst","-sha256","-sign",str(private),
++                            "-out",str(stage/"release.sig"),str(stage/"release.json")],check=True)
++            # Publicar somente chave pública. Confiança do cliente é fixada
++            # localmente por fingerprint obtido diretamente da chave privada.
++            (stage/"chave-publica.pem").write_bytes(key.read_bytes())
++            if channel.exists(): raise RuntimeError("Canal apareceu; preservar")
++            stage.rename(channel)
++    with tempfile.TemporaryDirectory() as t:
++        m,_=u.signed_release(channel,key,u.sha(key),Path(t),platform.machine())
++        if m.get("tipo")!="ancora" or m.get("versao")!="0.2.7" or m.get("motor_sha256")!=NEW:
++            raise RuntimeError("Canal existente diferente; não sobrescrever")
++
++
++def ensure_keys(folder):
++    if folder.is_symlink(): raise ValueError("Pasta de chaves é link")
++    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
++    if folder.stat().st_mode & 0o077: raise ValueError("Pasta de chaves precisa ser privada (0700)")
++    priv=folder/"chave-operacional.pem"; pub=folder/"chave-publica.pem"
++    if priv.exists():
++        if priv.is_symlink() or priv.stat().st_mode & 0o077: raise ValueError("Chave privada exposta/link")
++    else:
++        if pub.exists(): raise ValueError("Chave pública existente sem chave privada; não rotacionar")
++        # Geração em diretório privado, umask 077, nenhuma impressão do PEM.
++        fd=os.open(priv,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
++        with os.fdopen(fd,"wb") as out:
++            subprocess.run(["/usr/bin/openssl","genrsa","3072"],stdout=out,check=True)
++    data=subprocess.run(["/usr/bin/openssl","rsa","-in",str(priv),"-pubout"],
++                        capture_output=True,check=True).stdout
++    if pub.exists():
++        if pub.is_symlink() or data!=pub.read_bytes(): raise ValueError("Chaves existentes divergentes")
++    else:
++        with pub.open("xb") as f: f.write(data)
++    return priv,pub
++
++
++def main():
++    root=Path(__file__).resolve().parent.parent
++    home=Path.home()
++    app=home/"Applications"/u.APP
++    support=home/"Library/Application Support/Biblio Preparador/revista"
++    state=support.parent/"atualizador"
++    channel=home/"Library/CloudStorage/Dropbox/arquivos temporários/revista/canal-operacional-macos"
++    receipt=json.loads((root/"backups/recibos/instalacao-local-v027.json").read_bytes())
++    private,key=ensure_keys(support.parent/"publicador-privado")
++    anchor(receipt,app,support/"99-FERRAMENTAS",channel,private,key)
++    result=u.register_agent(channel,key,u.sha(key),app,support,state,Path(sys.executable),home)
++    # Tick real imediato via mesmo Python e mesmos parâmetros. Não envia nada.
++    for attempt in range(20):
++        try:
++            check=u.update(channel,key,u.sha(key),app,support,state,Path(sys.executable),apply=True)
++            break
++        except BlockingIOError:
++            if attempt==19: raise
++            time.sleep(1)
++    if check["estado"]!="ancora_verificada_sem_atualizacao":
++        raise RuntimeError("Primeira verificação não confirmou a âncora: "+check["estado"])
++    result["primeira_verificacao"]=check
++    u.atomic_json(root/"backups/recibos/ativacao-atualizador-macos.json",result)
++    print(json.dumps(result,ensure_ascii=False,indent=2))
++    print("Atualizador ativado; canal ancorado em 0.2.7. Nenhum envio de teste.")
++
++
++if __name__=="__main__":
++    try:
++        main()
++    except Exception as exc:
++        print("ATENÇÃO:",str(exc),file=sys.stderr)
++        sys.exit(2)
+--- /dev/null
++++ b/scripts/ATIVAR_ATUALIZADOR_BIBLIO.command
+@@ -0,0 +1,8 @@
++#!/bin/bash
++set -euo pipefail
++umask 077
++S="$(cd "$(dirname "$0")" && pwd)"
++export PYTHONDONTWRITEBYTECODE=1
++export PYTHONNOUSERSITE=1
++export PYTHONPYCACHEPREFIX=/private/tmp/biblio-pycache
++exec /usr/bin/python3 -B "$S/ativar_atualizador_biblio.py"
+--- /dev/null
++++ b/docs/CANDIDATO_V028_ATUALIZACAO.md
+@@ -0,0 +1,63 @@
++# Candidato Mac 0.2.8 — guarda de atualização, 01/01/2027
++
++A versão 0.2.7 foi **instalada e confirmada** no Mac principal:
++95 arquivos, manifesto e runtime íntegros, saúde real e 43 diários
++comparados byte a byte intactos após abertura, 21 modelos de IA e cinco
++memórias preservadas. Não houve novo envio de teste. A guarda de
++atualização definida na etapa anterior não fazia parte do bundle
++0.2.7, portanto não o modificar silenciosamente.
++
++A cópia separada `backups/rascunhos-desenvolvimento/v028-guarda-atualizacao`
++aplica exclusivamente o patch já aprovado em fonte
++`docs/patches/launcher-atualizacao-v1.patch` à embalagem 0.2.7 e incrementa
++`app-versao.json`. Sem alteração de lógica bibliográfica. Build Mac arm64:
++23 testes do build aprovados, manifesto 95/95:
++- SHA-256 do motor: `800e7389d2bc7972bb694d969e6bd5723e8621cec7195baaab4bee920e17a8b4`
++- runtime HTTP isolado: `abc1c9fe34f9c904`
++- executável: `b53b8a4b15990faeeb61587de8aa48b4bada5502aaed596229d34b594aaefc1e`.
++Teste em diretório temporário: bundle real 0.2.7→bundle real 0.2.8,
++assinatura transitória exclusiva do teste, dados/diário sintéticos,
++cinco memórias incrementadas artificialmente. Migração inicial
++automática do legado recusada, migração com consentimento simulado bem
++sucedida, saúde HTTP do novo bundle em acervo descartável, trava
++compartilhada bloqueando troca. A chave transitória foi descartada.
++O teste da trava usa flock real; não equivale a teste de abertura
++concorrente do executável nativo em produção.
++
++**Não instalado, não homologado operacionalmente, não assinado nem
++publicado no canal operacional.** A primeira migração real da versão
++legada exige o aplicativo fechado, consentimento, pacote de piloto
++controlado, verificação do runtime e homologação pós-abertura. Depois
++pode-se publicar o pacote operacional assinado. Não autorizar origem
++0.2.0, 0.2.2, Windows ou instalação limpa até verificar a estação e testar
++a compatibilidade real. O outro computador foi identificado pelo
++responsável como **0.2.0**, não 0.2.2, usando uma cópia privada em teste.
++Deixar apenas testes isolados sem API/limpeza; preservar registros, não
++permitir operação real cooperativa concorrente antes da coordenação.
++
++## Âncora do serviço independente de atualizações
++O 0.2.7 ativo é a referência local assinável **como âncora**, não pacote
++de distribuição. `scripts/ATIVAR_ATUALIZADOR_BIBLIO.command` é o único
++passo manual do Mac principal para criar a chave privada de publicação
++fora do projeto, sob `~/Library/Application Support/Biblio Preparador/publicador-privado`,
++cadastrar fingerprint e publicar âncora assinada no destino privado
++`~/Library/CloudStorage/Dropbox/arquivos temporários/revista/canal-operacional-macos`,
++registrar LaunchAgent `br.org.pibcuritiba.biblio.atualizador` a cada 900s.
++Antes exige recibo de instalação, saúde real, hash do motor ativo e
++executável exato. Reexecução do cadastro idempotente, nunca troca chave
++ou configuração divergente, não baixa versão mais antiga.
++`release.json` tipo âncora não possui arquivo de instalação nem origens
++autorizadas; qualquer motor antigo que a veja aguarda release operacional.
++A primeira verificação apenas valida a referência. O canal futuro só
++aceita release assinada compatível e com guarda de abertura; nenhuma
++promoção automática de candidato. A chave privada não integra Dropbox,
++GitHub, ZIP, backup técnico ou outra conta. A chave pública e fingerprint
++podem ser fornecidos ao cliente por caminho independente confiável.
++
++Comando a executar com 0.2.7 aberto (se ainda não executado):
++`/Users/paschoal/Documents/ChatGPT/revista/scripts/ATIVAR_ATUALIZADOR_BIBLIO.command`.
++Confirmar `backups/recibos/ativacao-atualizador-macos.json`, registro
++launchctl, primeira verificação. Não concluir ativação somente porque os
++scripts foram criados. 25 testes do atualizador/instalador aprovados,
++incluindo âncora, versão velha, rejeição de âncora que instala, execução
++idempotente do cadastro com launchctl simulado.
