@@ -1,0 +1,168 @@
+--- a/99-FERRAMENTAS/via_expressa_envio.py
++++ b/99-FERRAMENTAS/via_expressa_envio.py
+@@ -755,38 +755,74 @@
+ 
+ 
+ def processar_lote(raiz, origem, *, escopo="nenhum"):
+-    """Validar, tentar IA e enviar aptos no escopo explicitamente autorizado."""
++    """Validar, enviar os aptos antes da IA e reavaliar novas aprovações."""
+     if escopo not in ("nenhum", "todos", "documentos", "livros"):
+         raise ValueError("Escopo de processamento inválido.")
+-    print("Etapa 1/3 · Validação", flush=True)
++    print("Etapa 1/4 · Validação", flush=True)
+     validar_lote(raiz, origem)
+     atual = estado(raiz, origem)
+     sha = atual["sha"]
+     if motivo := atual.get("motivo_bloqueio"):
+         raise ValueError(motivo)
+     antes = ler(arquivo_envio(raiz, origem, sha), {}).get("itens", {})
+-    print("Etapa 2/3 · IA e conferência das evidências", flush=True)
+-    # Compatibilidade de testes/resultados legados sem política no estado.
+-    if any((pendencia_ia_agora(i) if i.get("tombo") else
+-            i.get("ia_elegivel") and not i.get("ia")) for i in atual["pendencias"]):
+-        analisar_pendencias(raiz, origem, sha)
+-    atual = estado(raiz, origem)
+-    if atual["sha"] != sha or atual.get("motivo_bloqueio"):
+-        raise ValueError("A revisão mudou ou está bloqueada. Nenhum envio automático.")
+-    agendar_retentativas(raiz, origem, atual)
+-    print("Etapa 3/3 · Aptos e exceções", flush=True)
+-    if escopo != "nenhum":
+-        enviar_lote(raiz, origem, sha, escopo=escopo)
+-        atual = estado(raiz, origem)
+-    depois = ler(arquivo_envio(raiz, origem, sha), {}).get("itens", {})
+-    novos = sum(i.get("estado") == "cadastrado" and antes.get(t, {}).get("estado") != "cadastrado"
+-                for t, i in depois.items())
+-    resumo = {k: atual[k] for k in ("andamento", "pendentes", "materiais_pendentes",
+-                                      "correspondencias", "aprovados_ia")}
+-    salvar(controle_lote(raiz, origem) / ("ciclo-" + sha + ".json"),
+-           {"escopo": escopo, "estado": "concluido", "novos_cadastros": novos,
+-            "ia": atual.get("ia_resumo", {}), "concluido_em": time.time(), **resumo})
+-    print(f"Ciclo concluído · {novos} novos cadastros · escopo {escopo}. Pendências preservadas.", flush=True)
++    caminho_ciclo = controle_lote(raiz, origem) / ("ciclo-" + sha + ".json")
++
++    def conferir_revisao():
++        corrente = estado(raiz, origem)
++        if corrente["sha"] != sha or corrente.get("motivo_bloqueio"):
++            raise ValueError("A revisão mudou ou está bloqueada. Nenhum envio automático adicional.")
++        return corrente
++
++    def registrar(etapa, situacao, corrente):
++        depois = ler(arquivo_envio(raiz, origem, sha), {}).get("itens", {})
++        novos = sum(i.get("estado") == "cadastrado" and antes.get(t, {}).get("estado") != "cadastrado"
++                    for t, i in depois.items())
++        resumo = {k: corrente.get(k, 0) for k in ("andamento", "pendentes", "materiais_pendentes",
++                                                  "correspondencias", "aprovados_ia")}
++        registro = {"escopo": escopo, "estado": situacao, "etapa": etapa, "novos_cadastros": novos,
++                    "ia": corrente.get("ia_resumo", {}), "atualizado_em": time.time(), **resumo}
++        if situacao == "concluido":
++            registro["concluido_em"] = registro["atualizado_em"]
++        salvar(caminho_ciclo, registro)
++        return registro, resumo
++
++    # Verificar antes do primeiro envio, além da conferência do manifesto
++    # dentro de enviar_lote. O diário oficial mantém idempotência na retomada.
++    etapa = "aptos_iniciais" if escopo != "nenhum" else "ia"
++    try:
++        if escopo != "nenhum":
++            atual = conferir_revisao()
++            registrar(etapa, "em_andamento", atual)
++            print("Etapa 2/4 · Envio dos aptos já validados (antes da IA)", flush=True)
++            enviar_lote(raiz, origem, sha, escopo=escopo)
++            atual = conferir_revisao()
++            registrar("aptos_iniciais_concluidos", "em_andamento", atual)
++        else:
++            print("Etapa 2/4 · Modo sem cadastro: envio ignorado", flush=True)
++
++        etapa = "ia"
++        registrar(etapa, "em_andamento", atual)
++        print("Etapa 3/4 · IA e conferência das evidências", flush=True)
++        tem_ia = any((pendencia_ia_agora(i) if i.get("tombo") else
++                      i.get("ia_elegivel") and not i.get("ia")) for i in atual["pendencias"])
++        if tem_ia:
++            analisar_pendencias(raiz, origem, sha)
++        atual = conferir_revisao()
++        agendar_retentativas(raiz, origem, atual)
++        etapa = "aptos_promovidos"
++        print("Etapa 4/4 · Novos aptos e exceções", flush=True)
++        if escopo != "nenhum" and tem_ia:
++            registrar(etapa, "em_andamento", atual)
++            enviar_lote(raiz, origem, sha, escopo=escopo)
++            atual = conferir_revisao()
++        registro, resumo = registrar("concluido", "concluido", atual)
++    except Exception:
++        # Preservar a etapa e os cadastros já confirmados mesmo com falha de IA.
++        # Não fazer envios adicionais após erro desconhecido; em nova execução,
++        # aptos já liberados entram na primeira passagem e confirmados são omitidos.
++        registrar(etapa, "interrompido", atual)
++        raise
++    print(f"Ciclo concluído · {registro['novos_cadastros']} novos cadastros · escopo {escopo}. Pendências preservadas.", flush=True)
+     print(json.dumps(resumo, ensure_ascii=False), flush=True)
+ 
+ 
+--- a/99-FERRAMENTAS/biblio_app_visual.py
++++ b/99-FERRAMENTAS/biblio_app_visual.py
+@@ -605,7 +605,9 @@
+   if(d.ultimo_erro) $('expressaResumo').textContent += ' Última interrupção registrada; confira o diário.';
+   const ultimo=d.ultimo_ciclo || {};
+   $('expressaUltimoCiclo').hidden=!ultimo.estado;
+-  $('expressaUltimoCiclo').textContent=ultimo.estado ? `Último ciclo registrado: ${nomesEscopo[ultimo.escopo] || ultimo.escopo}; ${ultimo.novos_cadastros || 0} novos cadastros. Conclusão do ciclo não equivale à conclusão do lote.` : '';
++  const estadosCiclo={em_andamento:'em andamento', interrompido:'interrompido', concluido:'concluído'};
++  const etapasCiclo={aptos_iniciais:'envio dos aptos iniciais', aptos_iniciais_concluidos:'aptos iniciais enviados', ia:'análise IA', aptos_promovidos:'envio dos novos aptos', concluido:'finalizado'};
++  $('expressaUltimoCiclo').textContent=ultimo.estado ? `Ciclo ${estadosCiclo[ultimo.estado] || ultimo.estado}: ${nomesEscopo[ultimo.escopo] || ultimo.escopo}${etapasCiclo[ultimo.etapa] ? ' · '+etapasCiclo[ultimo.etapa] : ''}; ${ultimo.novos_cadastros || 0} novos cadastros. ${ultimo.estado==='interrompido' ? 'Ao retomar, confirmados não serão reenviados.' : 'Conclusão do ciclo não equivale à conclusão do lote.'}` : '';
+   const ia=d.ia_resumo || {};
+   $('expressaIAResumo').hidden=!Object.values(ia).some(Boolean);
+   const espera=(ia.aguardar || 0)+(ia.retentar || 0), bloqueios=(ia.bloqueada || 0)+(ia.limite || 0);
+@@ -760,7 +762,7 @@
+   const descricao = seletor.selectedOptions[0].textContent;
+   abrirModal({
+     titulo:'Processar lote completo?',
+-    texto: `${origem.split('/').pop()} · ${descricao}. Validar, analisar as pendências e conferir as evidências. Autoriza retentativas limitadas da IA em segundo plano, sem novos cadastros fora deste ciclo.`,
++    texto: `${origem.split('/').pop()} · ${descricao}. Validar e enviar primeiro os aptos (se houver escopo de envio), analisar as pendências e depois enviar novos aptos neste ciclo. Autoriza retentativas limitadas da IA em segundo plano, sem novos cadastros fora deste ciclo.`,
+     alerta: escopo === 'nenhum' ? 'Não cadastra nenhum material.' :
+       'Autoriza cadastro real apenas dos itens aptos no escopo escolhido. Correspondências ambíguas, confirmados e pendências não resolvidas ficam preservados.',
+     confirmarTexto: escopo === 'nenhum' ? 'Processar sem enviar' : 'Processar e enviar aptos',
+--- a/99-FERRAMENTAS/test_via_expressa.py
++++ b/99-FERRAMENTAS/test_via_expressa.py
+@@ -398,6 +398,42 @@
+                 envio.processar_lote(raiz, origem, escopo="todos")
+         enviar.assert_not_called()
+ 
++    def test_ciclo_envia_aptos_antes_de_ia_e_preserva_checkpoint_se_ia_trava(self):
++        raiz, origem, sha = self._configurar_envio()
++        atual = dict(sha=sha, motivo_bloqueio="", pendencias=[{"tombo": "A", "ia_elegivel": True, "ia": None}],
++                     andamento={}, materiais_pendentes=1, correspondencias=0, aprovados_ia=0)
++        ordem = []
++        def enviar(*args, **kwargs):
++            ordem.append("envio")
++            self.assertEqual(kwargs["escopo"], "documentos")
++            envio.salvar(envio.arquivo_envio(raiz, origem, sha),
++                         {"itens": {"T1": {"estado": "cadastrado", "id": 123}}})
++        def falhar(*args, **kwargs):
++            ordem.append("ia")
++            raise TimeoutError("simulação de IA travada")
++        with patch.object(envio, "validar_lote"), patch.object(envio, "estado", return_value=atual), \
++             patch.object(envio, "enviar_lote", side_effect=enviar), \
++             patch.object(envio, "analisar_pendencias", side_effect=falhar):
++            with self.assertRaises(TimeoutError):
++                envio.processar_lote(raiz, origem, escopo="documentos")
++        self.assertEqual(ordem, ["envio", "ia"])
++        ciclo = envio.ler(envio.controle_lote(raiz, origem)/("ciclo-"+sha+".json"))
++        self.assertEqual(ciclo["estado"], "interrompido")
++        self.assertEqual(ciclo["etapa"], "ia")
++        self.assertEqual(ciclo["novos_cadastros"], 1)
++        self.assertEqual(ciclo["escopo"], "documentos")
++
++    def test_ciclo_envia_aptos_e_promovidos_no_mesmo_escopo(self):
++        raiz, origem, sha = self._configurar_envio()
++        atual = dict(sha=sha, motivo_bloqueio="", pendencias=[{"tombo": "A", "ia_elegivel": True, "ia": None}],
++                     andamento={}, materiais_pendentes=0, correspondencias=0, aprovados_ia=0)
++        ordem = []
++        with patch.object(envio, "validar_lote"), patch.object(envio, "estado", return_value=atual), \
++             patch.object(envio, "enviar_lote", side_effect=lambda *a, **k: ordem.append(("envio", k["escopo"]))), \
++             patch.object(envio, "analisar_pendencias", side_effect=lambda *a, **k: ordem.append(("ia", None))):
++            envio.processar_lote(raiz, origem, escopo="livros")
++        self.assertEqual(ordem, [("envio", "livros"), ("ia", None), ("envio", "livros")])
++
+     def test_escopo_documentos_exclui_livro_mesmo_apto(self):
+         raiz, origem, sha = self._configurar_envio()
+         with patch.object(envio, "cadastrar") as cadastrar:
