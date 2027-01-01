@@ -1,0 +1,1142 @@
+--- /dev/null
++++ b/scripts/atualizador_universal.py
+@@ -0,0 +1,532 @@
++#!/usr/bin/env python3
++"""Instalador/atualizador Mac version-aware. Nunca escreve no acervo.
++Só aceita release operacional assinada. Modo automático aguarda app fechado.
++"""
++import argparse
++import fcntl
++import hashlib
++import json
++import os
++import platform
++import plistlib
++import re
++import shutil
++import stat
++import time
++import urllib.request
++import subprocess
++import sys
++import tempfile
++import uuid
++import zipfile
++from contextlib import contextmanager, nullcontext
++from datetime import datetime
++from pathlib import Path
++
++import instalar_candidato_025 as base
++from preservar_memorias_biblio import MEMORIAS, preservar_memorias
++
++APP = "Biblio Preparador.app"
++BUNDLE = "br.org.pibcuritiba.biblio-preparador"
++VERSION = 1
++MAX_BYTES = 4 * 1024**3
++PACKAGE = base.PACKAGE
++
++
++def sha(path):
++    h = hashlib.sha256()
++    with path.open("rb") as f:
++        for block in iter(lambda: f.read(1024*1024), b""):
++            h.update(block)
++    return h.hexdigest()
++
++
++def version(value):
++    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value):
++        raise ValueError("Versão desconhecida")
++    return tuple(map(int, value.split(".")))
++
++
++def app_version(app):
++    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
++    if info.get("CFBundleIdentifier") != BUNDLE:
++        raise ValueError("Aplicativo não reconhecido")
++    v = info["CFBundleShortVersionString"]
++    version(v)
++    return v
++
++
++def guarded(app):
++    return plistlib.loads((app/"Contents/Info.plist").read_bytes()).get("BiblioUpdateGateVersion")==1
++
++
++def tree_hash(path):
++    """Inventário do backup: inclui links como links, não segue destinos."""
++    result = {}
++    for p in sorted(path.rglob("*")):
++        rel = str(p.relative_to(path))
++        if p.is_symlink():
++            result[rel] = ["link", os.readlink(p)]
++        elif p.is_file():
++            result[rel] = ["file", sha(p)]
++        elif p.is_dir():
++            result[rel] = ["dir"]
++        else:
++            raise ValueError("Objeto não reconhecido no inventário")
++    return result
++
++
++def verify_motor(path, digest):
++    data = json.loads((path / "versao-motor.json").read_bytes())
++    files = {str(p.relative_to(path)): sha(p) for p in sorted(path.rglob("*"))
++             if p.is_file() and "__pycache__" not in p.parts and
++             p.name not in set(MEMORIAS) | {"versao-motor.json"} and
++             (p.suffix in {".py", ".json", ".swift", ".sh", ".command"} or
++              p.name == "SectigoPublicServerAuthenticationCADVR36.pem")}
++    actual = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
++    if not files or data.get("arquivos") != files or data.get("versao") != actual or actual != digest:
++        raise ValueError("Manifesto do motor divergente")
++
++
++def secure_file(path):
++    if not path.is_file() or path.is_symlink():
++        raise ValueError("Arquivo necessário inexistente ou link: " + path.name)
++
++
++def signed_release(channel, key, fingerprint, staging, arch):
++    # Cópia local antes de verificar: o canal sincronizado pode mudar no meio.
++    for p in (key, channel/"release.json", channel/"release.sig"):
++        secure_file(p)
++    shutil.copyfile(key,staging/"trusted.pem")
++    if sha(staging/"trusted.pem") != fingerprint or not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
++        raise ValueError("Chave pública não corresponde à identidade cadastrada")
++    for n, limit in (("release.json", 65536), ("release.sig", 16384)):
++        if (channel/n).stat().st_size > limit:
++            raise ValueError("Manifesto/assinatura muito grande")
++        shutil.copyfile(channel/n, staging/n)
++    subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-verify", str(staging/"trusted.pem"),
++                    "-signature", str(staging/"release.sig"), str(staging/"release.json")],
++                   check=True, capture_output=True, timeout=15)
++    m = json.loads((staging/"release.json").read_bytes())
++    if (m.get("formato") != 1 or m.get("canal") != "operacional" or
++            m.get("homologado") is not True or m.get("plataforma") != "macos" or
++            not isinstance(m.get("arquiteturas"),list) or arch not in m["arquiteturas"] or
++            not isinstance(m.get("min_atualizador"), int) or
++            not 1 <= m["min_atualizador"] <= VERSION or
++            m.get("estrategia_dados") != "preservar_sem_migracao"):
++        raise ValueError("Release não autorizada/compatível")
++    version(m["versao"])
++    sources=m.get("origens")
++    if not isinstance(sources, list) or any(version(s) >= version(m["versao"]) for s in sources):
++        raise ValueError("Compatibilidade de versões inválida")
++    if not isinstance(m.get("primeira_instalacao"), bool):
++        raise ValueError("Compatibilidade de primeira instalação não informada")
++    if not all(re.fullmatch(r"[a-f0-9]{64}", m[k]) for k in ("motor_sha256","sha256")):
++        raise ValueError("Hash de motor inválido")
++    name=m["arquivo"]
++    if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9._-]+\.zip", name):
++        raise ValueError("Nome de pacote inválido")
++    if not isinstance(m["bytes"],int) or not 0 < m["bytes"] <= MAX_BYTES:
++        raise ValueError("Tamanho inválido")
++    p=channel/name
++    secure_file(p)
++    if p.stat().st_size != m["bytes"] or shutil.disk_usage(staging).free < m["bytes"]*3:
++        raise ValueError("Pacote incompleto ou espaço insuficiente")
++    target=staging/name
++    with p.open("rb") as src,target.open("xb") as dst:
++        remaining=m["bytes"]
++        while remaining:
++            block=src.read(min(1024*1024,remaining))
++            if not block:
++                raise ValueError("Cópia interrompida")
++            dst.write(block)
++            remaining-=len(block)
++        if src.read(1):
++            raise ValueError("Pacote mudou durante a cópia")
++    if sha(target) != m["sha256"]:
++        raise ValueError("SHA-256 do pacote divergente")
++    return m,target
++
++
++def extract(archive, dest):
++    dest.mkdir()
++    seen=set()
++    with zipfile.ZipFile(archive) as z:
++        entries=z.infolist()
++        total=sum(x.file_size for x in entries)
++        if len(entries)>20000 or total>MAX_BYTES or total*2>shutil.disk_usage(dest).free:
++            raise ValueError("Pacote supera limites de extração")
++        for x in entries:
++            parts=x.filename.rstrip("/").split("/")
++            if (not parts or parts[0]!=APP or any(p in ("",".","..") or "\\" in p or "\x00" in p for p in parts)):
++                raise ValueError("Caminho proibido no pacote")
++            fold="/".join(parts).casefold()
++            if fold in seen:
++                raise ValueError("Caminho duplicado no pacote")
++            seen.add(fold)
++            mode=x.external_attr>>16
++            if stat.S_IFMT(mode) not in (0,stat.S_IFREG,stat.S_IFDIR):
++                raise ValueError("Links e dispositivos não permitidos no pacote")
++            target=dest.joinpath(*parts)
++            if x.is_dir():
++                target.mkdir(parents=True,exist_ok=True)
++            else:
++                target.parent.mkdir(parents=True,exist_ok=True)
++                with z.open(x) as src,target.open("xb") as dst:
++                    shutil.copyfileobj(src,dst)
++                target.chmod(0o755 if mode & 0o111 else 0o644)
++    return dest/APP
++
++
++def atomic_json(path,value):
++    fd,temp=tempfile.mkstemp(dir=path.parent,prefix=".registro-")
++    try:
++        with os.fdopen(fd,"w") as f:
++            json.dump(value,f,ensure_ascii=False,indent=2)
++            f.flush()
++            os.fsync(f.fileno())
++        os.replace(temp,path)
++        sync_dir(path.parent)
++    finally:
++        if os.path.exists(temp):
++            os.unlink(temp)
++
++
++def sync_dir(path):
++    fd=os.open(path,os.O_RDONLY)
++    try:
++        os.fsync(fd)
++    finally:
++        os.close(fd)
++
++
++@contextmanager
++def exclusive(p, create=True):
++    if p.is_symlink():
++        raise ValueError("Trava é link")
++    with p.open("a+b" if create else "rb") as f:
++        fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
++        yield
++
++
++def data_inventory(livros):
++    # PDFs e outros arquivos intactos: registrar nome e tamanho; conteúdo de
++    # metadados/diários integralmente conferido. Nenhuma gravação em livros.
++    result={}
++    if livros.exists():
++        for p in sorted(livros.rglob("*")):
++            key=str(p.relative_to(livros))
++            if p.is_symlink():
++                result[key]=["link",os.readlink(p)]
++            elif p.is_file():
++                result[key]=[p.stat().st_size,sha(p) if p.suffix.lower() in
++                             {".json",".jsonl",".csv",".tsv",".md",".txt",".sqlite",".db",".yaml",".yml",".xml"} else None]
++    return result
++
++
++def confirm_closed():
++    if not base.process_closed():
++        raise RuntimeError("Aguardando fechamento normal do Biblio; nada alterado")
++
++
++def probe(candidate, python):
++    # Servidor descartável, sem credenciais, filas, acervo ou monitor de IA.
++    # Usa as rotas reais do servidor, sem chamar main/monitorar_retentativas.
++    with tempfile.TemporaryDirectory(prefix="biblio-probe-") as td:
++        env={"HOME":td,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin",
++             "PYTHONNOUSERSITE":"1","PYTHONDONTWRITEBYTECODE":"1",
++             "PYTHONPYCACHEPREFIX":td+"/cache","BIBLIO_CLAUDE":"0","BIBLIO_APPLE":"0"}
++        code=(
++            "import pathlib,sys; import biblio_app_visual as m; "
++            "m.Handler.raiz=pathlib.Path(sys.argv[1]); "
++            "m.svc.inicializar_biblioteca(m.Handler.raiz); "
++            "s=m.ThreadingHTTPServer(('127.0.0.1',0),m.Handler); "
++            "print(s.server_address[1],flush=True); s.serve_forever()"
++        )
++        import select
++        with tempfile.TemporaryFile() as err:
++            proc=subprocess.Popen([str(python),"-B","-c",code,td+"/livros"],
++                    cwd=candidate/PACKAGE,env=env,stdout=subprocess.PIPE,stderr=err,text=True)
++            try:
++                if not select.select([proc.stdout],[],[],30)[0]:
++                    raise RuntimeError("Servidor isolado sem resposta")
++                # inicialização pode imprimir mensagens; PORTA é a última linha numérica.
++                deadline=time.monotonic()+30
++                while time.monotonic()<deadline:
++                    line=proc.stdout.readline().strip()
++                    if line.isdigit():
++                        port=int(line)
++                        break
++                    if proc.poll() is not None or not line:
++                        raise RuntimeError("Falha de inicialização isolada")
++                else:
++                    raise RuntimeError("Porta do teste isolado não identificada")
++                with urllib.request.urlopen("http://127.0.0.1:"+str(port)+"/api/health",timeout=5) as resp:
++                    h=json.load(resp)
++                if h.get("versao_app")!=app_version(candidate) or h.get("ocupado") or h.get("app")!="biblio-preparador-visual":
++                    raise RuntimeError("Saúde isolada divergente")
++                return h["versao_motor"]
++            finally:
++                proc.terminate()
++                try:
++                    proc.wait(timeout=5)
++                except subprocess.TimeoutExpired:
++                    proc.kill(); proc.wait()
++
++
++def safe_dir(p):
++    if p.is_symlink() or (p.exists() and not p.is_dir()):
++        raise ValueError("Diretório não reconhecido: "+p.name)
++
++
++def restore(tx,app,active):
++    # Recupera somente código. NUNCA restaura/retrocede livros e cadastros.
++    id=tx["id"]
++    if not re.fullmatch(r"[a-f0-9]{16}",id):
++        raise ValueError("ID de transação inválido")
++    expected={"app_old":app.with_name(".biblio-anterior-"+id+".app"),
++              "app_stage":app.with_name(".biblio-novo-"+id+".app"),
++              "tools_old":active.with_name(".ferramentas-anteriores-"+id),
++              "tools_stage":active.with_name(".ferramentas-novas-"+id)}
++    if any(Path(tx[k])!=v or v.is_symlink() for k,v in expected.items()):
++        raise ValueError("Caminho de recuperação inválido")
++    for dest,old,stage,had in ((active,Path(tx["tools_old"]),Path(tx["tools_stage"]),tx["had_tools"]),
++                              (app,Path(tx["app_old"]),Path(tx["app_stage"]),tx["had_app"])):
++        if old.exists():
++            if dest.exists():
++                if stage.exists():
++                    raise RuntimeError("Conflito na recuperação; preservar todas as cópias")
++                dest.rename(stage)
++            old.rename(dest)
++            sync_dir(dest.parent)
++        elif not had and dest.exists() and not stage.exists():
++            dest.rename(stage)
++            sync_dir(dest.parent)
++        elif had and not dest.exists():
++            raise RuntimeError("Cópia anterior ausente; intervenção necessária")
++
++
++def update(channel,key,fingerprint,app,support,state,python,*,apply=True,require_guard=True,
++           closed=confirm_closed,probe_fn=probe,arch=None):
++    if arch is None:
++        if platform.system()!="Darwin":
++            raise RuntimeError("Adaptador Windows ainda não homologado")
++        arch=platform.machine()
++    active=support/"99-FERRAMENTAS"
++    livros=support/"livros"
++    for p in (app,support,active,livros,state):
++        safe_dir(p)
++    state.mkdir(mode=0o700,parents=True,exist_ok=True)
++    with exclusive(state/"atualizador.lock"):
++        journal=state/"transacao.json"
++        if journal.exists():
++            tx=json.loads(journal.read_bytes())
++            closed()
++            lock=livros/"_controle/processamento.lock"
++            with (exclusive(lock,False) if lock.exists() else nullcontext()):
++                closed()
++                restore(tx,app,active)
++                journal.unlink()
++                sync_dir(state)
++            return {"estado":"recuperado_apos_interrupcao","transacao":tx["id"]}
++        old=app_version(app) if app.exists() else None
++        for receipt_path in sorted(state.glob("preservado-*/recibo.json")):
++            r=json.loads(receipt_path.read_bytes())
++            if r.get("estado")=="instalado_saude_real_pendente" and r.get("destino")==old:
++                h=base.health() if arch==platform.machine() else {}
++                if (r.get("runtime_id") and h.get("versao_app")==old
++                        and h.get("versao_motor")==r["runtime_id"]):
++                    verify_motor(active,r["motor_sha256"])
++                    verify_motor(app/PACKAGE,r["motor_sha256"])
++                    r["estado"]="instalado_saude_real_confirmada"
++                    atomic_json(receipt_path,r)
++                else:
++                    return {"estado":"aguardando_primeira_abertura_verificada","versao":old}
++        if bool(old)!=active.exists() or (old is None and livros.exists() and any(livros.iterdir())):
++            raise ValueError("Instalação parcial/estado órfão; não sobrescrever")
++        with tempfile.TemporaryDirectory(dir=state,prefix="download-") as td:
++            staging=Path(td)
++            m,archive=signed_release(channel,key,fingerprint,staging,arch)
++            if old and version(old)>=version(m["versao"]):
++                return {"estado":"atualizado_ou_mais_novo","versao":old}
++            if (old is None and not m["primeira_instalacao"]) or (old and old not in m["origens"]):
++                raise ValueError("Versão de origem não homologada para esta release")
++            candidate=extract(archive,staging/"extraido")
++            if app_version(candidate)!=m["versao"] or not os.access(candidate/"Contents/MacOS/BiblioPreparador",os.X_OK):
++                raise ValueError("Bundle inválido")
++            verify_motor(candidate/PACKAGE,m["motor_sha256"])
++            runtime_id=probe_fn(candidate,python)
++            if not apply:
++                return {"estado":"pacote_verificado_sem_instalacao","origem":old,"destino":m["versao"]}
++            if require_guard and old and not guarded(app):
++                return {"estado":"migracao_inicial_manual_necessaria","origem":old,"destino":m["versao"]}
++            if not guarded(candidate):
++                raise ValueError("Release sem trava de abertura compartilhada")
++            closed()
++            # No legacy lock: only proceed after confirmed closed. Never create
++            # a lock within the existing collection merely to update.
++            lock=livros/"_controle/processamento.lock"
++            if lock.is_symlink():
++                raise ValueError("Trava operacional é link")
++            with (exclusive(lock,False) if lock.exists() else nullcontext()):
++                closed()
++                app.parent.mkdir(parents=True,exist_ok=True)
++                support.mkdir(parents=True,exist_ok=True)
++                id=uuid.uuid4().hex[:16]
++                backup=state/("preservado-"+id)
++                backup.mkdir(mode=0o700)
++                before=data_inventory(livros)
++                # No unknown actively-used data silently discarded. Old
++                # source files, generated OCR and cache remain in full backup.
++                if old:
++                    for p in active.rglob("*"):
++                        if p.is_file() and not (candidate/PACKAGE/p.relative_to(active)).exists():
++                            if (p.name!="vision-ocr" and "__pycache__" not in p.parts and
++                                p.suffix not in {".py",".swift",".sh",".command",".md"}):
++                                raise ValueError("Arquivo local não migrado; intervenção necessária: "+p.name)
++                    for src,dst in ((app,backup/APP),(active,backup/"99-FERRAMENTAS")):
++                        shutil.copytree(src,dst,symlinks=True)
++                        if tree_hash(src)!=tree_hash(dst):
++                            raise RuntimeError("Backup de código divergente")
++                atomic_json(backup/"acervo-inventario.json",before)
++                for rel,info in before.items():
++                    if isinstance(info[0],int) and info[1]:
++                        target=backup/"estado-preservado"/rel
++                        target.parent.mkdir(parents=True,exist_ok=True)
++                        shutil.copy2(livros/rel,target)
++                        if sha(target)!=info[1]:
++                            raise RuntimeError("Backup de metadados divergente")
++                ap=app.with_name(".biblio-novo-"+id+".app")
++                ao=app.with_name(".biblio-anterior-"+id+".app")
++                tp=active.with_name(".ferramentas-novas-"+id)
++                to=active.with_name(".ferramentas-anteriores-"+id)
++                tx={"id":id,"app_old":str(ao),"app_stage":str(ap),
++                    "tools_old":str(to),"tools_stage":str(tp),"had_app":bool(old),
++                    "had_tools":bool(old),"origem":old,"destino":m["versao"],"backup":str(backup)}
++                # Stage in same filesystem; journal before any active rename.
++                shutil.copytree(candidate,ap,symlinks=False)
++                shutil.copytree(candidate/PACKAGE,tp)
++                memories=preservar_memorias(active,tp) if old else {}
++                verify_motor(ap/PACKAGE,m["motor_sha256"])
++                verify_motor(tp,m["motor_sha256"])
++                atomic_json(journal,tx)
++                try:
++                    closed()
++                    if old:
++                        app.rename(ao)
++                        sync_dir(app.parent)
++                    ap.rename(app)
++                    sync_dir(app.parent)
++                    if old:
++                        active.rename(to)
++                        sync_dir(active.parent)
++                    tp.rename(active)
++                    sync_dir(active.parent)
++                    verify_motor(active,m["motor_sha256"])
++                    verify_motor(app/PACKAGE,m["motor_sha256"])
++                    if data_inventory(livros)!=before:
++                        raise RuntimeError("Acervo mudou durante a troca")
++                    closed()
++                    receipt={"estado":"instalado_saude_real_pendente","origem":old,
++                             "destino":m["versao"],"motor_sha256":m["motor_sha256"],"runtime_id":runtime_id,
++                             "memorias":memories,"arquivos_estado":len(before),"backup":str(backup),
++                             "data":datetime.now().astimezone().isoformat()}
++                    atomic_json(backup/"recibo.json",receipt)
++                except BaseException:
++                    closed()
++                    restore(tx,app,active)
++                    journal.unlink()
++                    sync_dir(state)
++                    raise
++                # Transaction completed; old raw directories retained as
++                # additional safety copies until retention/health confirmation.
++                journal.unlink()
++                sync_dir(state)
++                return receipt
++
++
++def main():
++    ap=argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("acao",choices=["inventariar","conferir","instalar","automatico","recuperar","configurar"])
++    ap.add_argument("--canal",type=Path)
++    ap.add_argument("--chave",type=Path)
++    ap.add_argument("--fingerprint")
++    ap.add_argument("--python",type=Path,default=Path(sys.executable))
++    a=ap.parse_args()
++    home=Path.home()
++    app=home/"Applications"/APP
++    support=home/"Library/Application Support/Biblio Preparador/revista"
++    state=support.parent/"atualizador"
++    if platform.system()!="Darwin":
++        raise RuntimeError("Windows: adaptador e runtime ainda não homologados")
++    if a.acao=="inventariar":
++        try:
++            fechado=base.process_closed()
++        except (OSError,RuntimeError):
++            fechado=None
++        print(json.dumps({"versao":app_version(app) if app.exists() else None,
++                          "app":str(app),"suporte":str(support),"arquitetura":platform.machine(),
++                          "python":str(a.python),"motor_fechado":fechado},ensure_ascii=False))
++        return
++    if a.acao=="recuperar":
++        with exclusive(state/"atualizador.lock"):
++            confirm_closed()
++            p=state/"transacao.json"
++            tx=json.loads(p.read_bytes())
++            lock=support/"livros/_controle/processamento.lock"
++            with (exclusive(lock,False) if lock.exists() else nullcontext()):
++                confirm_closed()
++                restore(tx,app,support/"99-FERRAMENTAS")
++                p.unlink()
++                sync_dir(state)
++            print("Código anterior recuperado; acervo intocado.")
++        return
++    if a.acao=="configurar":
++        if not all((a.canal,a.chave,a.fingerprint)):
++            ap.error("Informe canal operacional, chave pública e fingerprint confirmado")
++        # Cadastro explícito, após validar um pacote assinado. Não instalar.
++        result=update(a.canal,a.chave,a.fingerprint,app,support,state,a.python,apply=False)
++        if result["estado"]!="pacote_verificado_sem_instalacao":
++            raise RuntimeError("Cadastro exige uma release posterior verificada")
++        agent_dir=home/"Library/LaunchAgents"
++        agent_dir.mkdir(exist_ok=True)
++        entry=agent_dir/"br.org.pibcuritiba.biblio.atualizador.plist"
++        if entry.exists():
++            raise RuntimeError("Agente existente; reconciliar antes de configurar")
++        enrolled=state/"chave-publica.pem"
++        if enrolled.exists():
++            raise RuntimeError("Chave já cadastrada; não substituir")
++        state.mkdir(mode=0o700,parents=True,exist_ok=True)
++        for src in (Path(__file__),Path(base.__file__),Path(__file__).with_name("preservar_memorias_biblio.py")):
++            shutil.copy2(src,state/src.name)
++        shutil.copyfile(a.chave,enrolled)
++        if sha(enrolled)!=a.fingerprint:
++            raise ValueError("Chave mudou durante o cadastro")
++        args=[str(a.python),"-B",str(state/Path(__file__).name),"automatico","--canal",
++              str(a.canal.resolve()),"--chave",str(enrolled),"--fingerprint",a.fingerprint,
++              "--python",str(a.python)]
++        with entry.open("xb") as f:
++            plistlib.dump({"Label":"br.org.pibcuritiba.biblio.atualizador","ProgramArguments":args,
++                           "StartInterval":900,"RunAtLoad":True,
++                           "StandardOutPath":str(state/"atualizador.log"),
++                           "StandardErrorPath":str(state/"atualizador-erros.log")},f)
++        subprocess.run(["/bin/launchctl","bootstrap","gui/"+str(os.getuid()),str(entry)],check=True)
++        print("Agente cadastrado; verificações a cada 15 minutos, app fechado.")
++        return
++    if not all((a.canal,a.chave,a.fingerprint)):
++        ap.error("Informe canal operacional, chave pública e fingerprint confirmado")
++    if a.acao=="instalar":
++        # Consentimento para fechar o legado e não o abrir durante a troca.
++        if input("Feche o Biblio e não o abra até a conclusão. Digite INSTALAR: ").strip()!="INSTALAR":
++            raise RuntimeError("Migração cancelada")
++    print(json.dumps(update(a.canal,a.chave,a.fingerprint,app,support,state,a.python,
++                            apply=a.acao in ("automatico","instalar"),
++                            require_guard=a.acao!="instalar"),ensure_ascii=False))
++
++
++if __name__=="__main__":
++    try:
++        main()
++    except Exception as exc:
++        print("ATENÇÃO:",str(exc),file=sys.stderr)
++        sys.exit(2)
+--- /dev/null
++++ b/scripts/INSTALADOR_UNIVERSAL_BIBLIO.command
+@@ -0,0 +1,6 @@
++#!/bin/bash
++set -euo pipefail
++S="$(cd "$(dirname "$0")" && pwd)"
++export PYTHONDONTWRITEBYTECODE=1
++if [ "$#" -eq 0 ]; then set -- inventariar; fi
++exec /usr/bin/python3 -B "$S/atualizador_universal.py" "$@"
+--- /dev/null
++++ b/scripts/preservar_memorias_biblio.py
+@@ -0,0 +1,53 @@
++"""Mescla memórias mutáveis sem transportar código antigo à instalação nova."""
++import json
++import os
++import tempfile
++
++MEMORIAS = {
++    "titulos-ruidosos-conhecidos.json": "itens",
++    "autores-ruidosos-conhecidos.json": "itens",
++    "editoras-cidades.json": "editoras",
++    "periodicos-conhecidos.json": "periodicos",
++    "autores-conhecidos.json": "autores",
++}
++
++
++def preservar_memorias(anterior, destino):
++    resultado = {}
++    for nome, campo in MEMORIAS.items():
++        a, b = anterior / nome, destino / nome
++        if not a.exists() and not a.is_symlink():
++            continue
++        if a.is_symlink() or b.is_symlink() or not a.is_file() or not b.is_file():
++            raise ValueError("Memória não migrável: " + nome)
++        velho, novo = (json.loads(p.read_text(encoding="utf-8")) for p in (a, b))
++        if not isinstance(velho, dict) or not isinstance(novo, dict):
++            raise ValueError("Formato desconhecido: " + nome)
++        if velho.get("versao") != novo.get("versao"):
++            raise ValueError("Esquema de memória incompatível: " + nome)
++        if not isinstance(velho.get(campo), list) or not isinstance(novo.get(campo), list):
++            raise ValueError("Lista de memória inválida: " + nome)
++        # Campos locais adicionais e valores locais não derivados são mantidos.
++        mescla = dict(novo, **velho)
++        lista = list(velho[campo])
++        vistos = {json.dumps(x, sort_keys=True, ensure_ascii=False) for x in lista}
++        for item in novo[campo]:
++            chave = json.dumps(item, sort_keys=True, ensure_ascii=False)
++            if chave not in vistos:
++                lista.append(item)
++                vistos.add(chave)
++        mescla[campo] = lista
++        total = "total_" + campo
++        if total in mescla:
++            mescla[total] = len(lista)
++        fd, temp = tempfile.mkstemp(dir=b.parent, prefix=".memoria-")
++        try:
++            with os.fdopen(fd, "w", encoding="utf-8") as f:
++                json.dump(mescla, f, ensure_ascii=False, indent=2)
++                f.write("\n")
++            os.replace(temp, b)
++        finally:
++            if os.path.exists(temp):
++                os.unlink(temp)
++        resultado[nome] = {"anteriores": len(velho[campo]), "mesclados": len(lista)}
++    return resultado
+--- /dev/null
++++ b/scripts/publicar_release_biblio.py
+@@ -0,0 +1,80 @@
++#!/usr/bin/env python3
++"""Prepara release operacional Mac em diretório NOVO; assinatura externa.
++Executar somente pelo responsável após homologação documentada.
++A chave privada jamais deve estar no projeto ou na pasta sincronizada.
++"""
++import argparse
++import json
++import os
++import re
++import subprocess
++import sys
++import zipfile
++from pathlib import Path
++
++import atualizador_universal as u
++
++
++def publicar(app, destino, chave, origens, arquiteturas, comprovante, primeira=False):
++    if destino.exists() or destino.is_symlink():
++        raise ValueError("Destino já existe; não sobrescrever publicação")
++    u.secure_file(chave)
++    u.secure_file(comprovante)
++    # Comprovante técnico de homologação do release; aprovação humana
++    # necessária, não inferida da mera existência de testes.
++    proof=json.loads(comprovante.read_bytes())
++    v=u.app_version(app)
++    if not u.guarded(app):
++        raise ValueError("Bundle sem trava de abertura compartilhada; não publicar")
++    motor=json.loads((app/u.PACKAGE/"versao-motor.json").read_bytes())["versao"]
++    u.verify_motor(app/u.PACKAGE,motor)
++    if (proof.get("estado")!="homologacao_operacional_aprovada" or
++            proof.get("versao")!=v or proof.get("motor_sha256")!=motor or
++            proof.get("executavel_sha256")!=u.sha(app/"Contents/MacOS/BiblioPreparador") or
++            sorted(proof.get("origens_testadas",[]))!=sorted(origens) or
++            sorted(proof.get("arquiteturas_testadas",[]))!=sorted(arquiteturas) or
++            proof.get("primeira_instalacao_testada") is not primeira):
++        raise ValueError("Comprovante de homologação incompatível")
++    if any(u.version(s)>=u.version(v) for s in origens) or not arquiteturas or any(a not in ("arm64","x86_64") for a in arquiteturas):
++        raise ValueError("Versões/arquiteturas incompatíveis")
++    # Não permitir chave privada em projeto, canal ou bundle.
++    project=Path(__file__).resolve().parent.parent
++    if any(k==chave.resolve() or k in chave.resolve().parents
++           for k in (project,destino.resolve(),app.resolve())):
++        raise ValueError("Chave privada precisa ficar fora da distribuição e projeto")
++    destino.mkdir(mode=0o700,parents=True)
++    pack=destino/("biblio-macos-"+v+".zip")
++    with zipfile.ZipFile(pack,"x",compression=zipfile.ZIP_DEFLATED) as z:
++        for p in sorted(app.rglob("*")):
++            if p.is_symlink():
++                raise ValueError("Link no bundle; empacotamento não autorizado")
++            if p.is_file():
++                z.write(p,Path(u.APP)/p.relative_to(app))
++    m={"formato":1,"canal":"operacional","homologado":True,"plataforma":"macos",
++       "arquiteturas":arquiteturas,"min_atualizador":1,"estrategia_dados":"preservar_sem_migracao",
++       "versao":v,"origens":origens,"primeira_instalacao":primeira,
++       "arquivo":pack.name,"bytes":pack.stat().st_size,"sha256":u.sha(pack),
++       "motor_sha256":motor,"prova_homologacao_sha256":u.sha(comprovante)}
++    if m["bytes"]>u.MAX_BYTES:
++        raise ValueError("Pacote excede limite aceito")
++    manifest=destino/"release.json"
++    manifest.write_text(json.dumps(m,ensure_ascii=False,indent=2)+"\n")
++    subprocess.run(["/usr/bin/openssl","dgst","-sha256","-sign",str(chave),
++                    "-out",str(destino/"release.sig"),str(manifest)],check=True)
++    print(json.dumps(m,ensure_ascii=False))
++
++
++if __name__=="__main__":
++    a=argparse.ArgumentParser(description=__doc__)
++    a.add_argument("--app",type=Path,required=True)
++    a.add_argument("--destino",type=Path,required=True)
++    a.add_argument("--chave-privada",type=Path,required=True)
++    a.add_argument("--comprovante",type=Path,required=True)
++    a.add_argument("--origem",action="append",default=[])
++    a.add_argument("--arquitetura",action="append",required=True)
++    a.add_argument("--primeira-instalação",action="store_true",dest="primeira")
++    args=a.parse_args()
++    try:
++        publicar(args.app,args.destino,args.chave_privada,args.origem,args.arquitetura,args.comprovante,args.primeira)
++    except Exception as e:
++        print("ATENÇÃO:",e,file=sys.stderr); sys.exit(2)
+--- /dev/null
++++ b/scripts/test_atualizador_universal.py
+@@ -0,0 +1,188 @@
++import json
++import os
++import plistlib
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++import zipfile
++from pathlib import Path
++from unittest.mock import patch
++import atualizador_universal as u
++from preservar_memorias_biblio import MEMORIAS, preservar_memorias
++
++class TestUpdater(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.tmp=tempfile.TemporaryDirectory()
++        cls.root=Path(cls.tmp.name)
++        cls.private=cls.root/"privada.pem"
++        cls.key=cls.root/"publica.pem"
++        subprocess.run(["/usr/bin/openssl","genrsa","-out",str(cls.private),"2048"],check=True,capture_output=True)
++        subprocess.run(["/usr/bin/openssl","rsa","-in",str(cls.private),"-pubout","-out",str(cls.key)],check=True,capture_output=True)
++    @classmethod
++    def tearDownClass(cls):
++        cls.tmp.cleanup()
++    def setUp(self):
++        self.t=tempfile.TemporaryDirectory(dir=self.root)
++        self.addCleanup(self.t.cleanup)
++        self.d=Path(self.t.name)
++        self.app=self.d/"Applications"/u.APP
++        self.support=self.d/"support"/"revista"
++        self.active=self.support/"99-FERRAMENTAS"
++        self.livros=self.support/"livros"
++        self.state=self.d/"updater"
++        self.channel=self.d/"canal"
++        self.channel.mkdir()
++        self.make_app(self.app,"0.2.2")
++        self.active.mkdir(parents=True)
++        for n,k in MEMORIAS.items():
++            (self.active/n).write_text(json.dumps({"versao":1,k:[{"valor":"aprendido"}],"local":"preservar"}))
++        (self.active/"motor.py").write_text("versao_antiga=True")
++        ctl=self.livros/"_controle"/"via-expressa"
++        ctl.mkdir(parents=True)
++        (ctl/"diario.json").write_text('{"id_servidor": 123, "enviado": true}')
++        (ctl/"revisao.json").write_text('{"humana":true}')
++        (ctl.parent/"processamento.lock").touch()
++        (self.livros/"material.pdf").write_bytes(b"%PDF-exemplo")
++        self.before=u.tree_hash(self.livros)
++        self.new=self.d/"fonte"/u.APP
++        self.make_app(self.new,"0.2.7")
++        info=self.new/"Contents/Info.plist"; plist=plistlib.loads(info.read_bytes()); plist["BiblioUpdateGateVersion"]=1; info.write_bytes(plistlib.dumps(plist))
++        t=self.new/u.PACKAGE; t.mkdir(parents=True)
++        (t/"motor.py").write_text("versao_nova=True")
++        for n,k in MEMORIAS.items():
++            (t/n).write_text(json.dumps({"versao":1,k:[{"valor":"novo"}]}))
++        files={"motor.py":u.sha(t/"motor.py")}
++        import hashlib
++        digest=hashlib.sha256(json.dumps(files,sort_keys=True).encode()).hexdigest()
++        (t/"versao-motor.json").write_text(json.dumps({"versao":digest,"arquivos":files}))
++        self.z=self.channel/"release.zip"
++        with zipfile.ZipFile(self.z,"w") as z:
++            for p in self.new.rglob("*"):
++                if p.is_file():
++                    z.write(p,p.relative_to(self.new.parent))
++        self.m={"formato":1,"canal":"operacional","homologado":True,"plataforma":"macos",
++               "arquiteturas":["teste"],"min_atualizador":1,"estrategia_dados":"preservar_sem_migracao",
++               "versao":"0.2.7","origens":["0.2.2","0.2.3","0.2.4","0.2.5","0.2.6"],
++               "primeira_instalacao":True,"arquivo":self.z.name,"bytes":self.z.stat().st_size,
++               "sha256":u.sha(self.z),"motor_sha256":digest}
++        self.sign()
++    def make_app(self,app,v):
++        exe=app/"Contents/MacOS/BiblioPreparador"
++        exe.parent.mkdir(parents=True)
++        exe.write_text("#!/bin/sh\nexit 0\n")
++        exe.chmod(0o755)
++        (app/"Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier":u.BUNDLE,"CFBundleShortVersionString":v}))
++    def sign(self):
++        manifest=self.channel/"release.json"
++        manifest.write_text(json.dumps(self.m))
++        subprocess.run(["/usr/bin/openssl","dgst","-sha256","-sign",str(self.private),
++                        "-out",str(self.channel/"release.sig"),str(manifest)],check=True,capture_output=True)
++    def run_update(self,**kwargs):
++        opts={"closed":lambda:None,"probe_fn":lambda *a:"motor-fixture","arch":"teste","require_guard":False}
++        opts.update(kwargs)
++        return u.update(self.channel,self.key,u.sha(self.key),self.app,self.support,self.state,Path(sys.executable),**opts)
++    def assert_old(self):
++        self.assertEqual(u.app_version(self.app),"0.2.2")
++        self.assertEqual(u.tree_hash(self.livros),self.before)
++        self.assertIn("antiga",(self.active/"motor.py").read_text())
++    def test_migracao_direta_022_preserva_tudo(self):
++        r=self.run_update()
++        self.assertEqual(r["destino"],"0.2.7")
++        self.assertEqual(u.tree_hash(self.livros),self.before)
++        for n,k in MEMORIAS.items():
++            m=json.loads((self.active/n).read_text())
++            self.assertEqual(m[k],[{"valor":"aprendido"},{"valor":"novo"}])
++            self.assertEqual(m["local"],"preservar")
++        b=Path(r["backup"])
++        self.assertEqual((b/"estado-preservado/_controle/via-expressa/diario.json").read_bytes(),
++                         (self.livros/"_controle/via-expressa/diario.json").read_bytes())
++        self.assertEqual(u.app_version(b/u.APP),"0.2.2")
++        self.assertEqual(self.run_update()["estado"],"aguardando_primeira_abertura_verificada")
++    def test_instalacao_nova(self):
++        shutil.rmtree(self.app); shutil.rmtree(self.support)
++        r=self.run_update()
++        self.assertIsNone(r["origem"])
++        self.assertEqual(u.app_version(self.app),"0.2.7")
++        self.assertFalse(self.livros.exists())
++    def test_so_conferir(self):
++        self.assertEqual(self.run_update(apply=False)["estado"],"pacote_verificado_sem_instalacao")
++        self.assert_old()
++    def test_assinatura_adulterada(self):
++        (self.channel/"release.json").write_text("{}")
++        with self.assertRaises(subprocess.CalledProcessError): self.run_update()
++        self.assert_old()
++    def test_zip_adulterado(self):
++        with self.z.open("r+b") as f: f.seek(10); f.write(b"X")
++        with self.assertRaisesRegex(ValueError,"SHA-256"): self.run_update()
++        self.assert_old()
++    def test_origem_desconhecida(self):
++        self.m["origens"]=["0.2.6"]; self.sign()
++        with self.assertRaisesRegex(ValueError,"origem"): self.run_update()
++        self.assert_old()
++    def test_agente_nao_troca_legado_sem_trava(self):
++        self.assertEqual(self.run_update(require_guard=True)["estado"],"migracao_inicial_manual_necessaria")
++        self.assert_old()
++    def test_app_ativo(self):
++        def busy(): raise RuntimeError("ocupado")
++        with self.assertRaisesRegex(RuntimeError,"ocupado"): self.run_update(closed=busy)
++        self.assert_old()
++    def test_trava_ativa(self):
++        with u.exclusive(self.livros/"_controle/processamento.lock",False):
++            with self.assertRaises(BlockingIOError): self.run_update()
++        self.assert_old()
++    def test_esquema_incompativel(self):
++        p=self.active/"autores-conhecidos.json"; p.write_text('{"versao":99,"autores":[]}')
++        with self.assertRaisesRegex(ValueError,"Esquema"): self.run_update()
++        self.assert_old()
++    def test_rollback_apos_troca(self):
++        original=u.verify_motor
++        def fail(path,digest):
++            if path==self.active: raise ValueError("simulacao falha")
++            original(path,digest)
++        with patch.object(u,"verify_motor",side_effect=fail):
++            with self.assertRaisesRegex(ValueError,"simulacao"): self.run_update()
++        self.assert_old()
++        self.assertFalse((self.state/"transacao.json").exists())
++    def test_recuperar_interrupcao(self):
++        self.state.mkdir()
++        id="0123456789abcdef"
++        old=self.app.with_name(".biblio-anterior-"+id+".app")
++        stage=self.app.with_name(".biblio-novo-"+id+".app")
++        self.app.rename(old)
++        shutil.copytree(self.new,self.app)
++        tx={"id":id,"app_old":str(old),"app_stage":str(stage),
++            "tools_old":str(self.active.with_name(".ferramentas-anteriores-"+id)),
++            "tools_stage":str(self.active.with_name(".ferramentas-novas-"+id)),
++            "had_app":True,"had_tools":True}
++        u.atomic_json(self.state/"transacao.json",tx)
++        self.assertEqual(self.run_update()["estado"],"recuperado_apos_interrupcao")
++        self.assert_old()
++    def test_traversal_zip(self):
++        with zipfile.ZipFile(self.z,"w") as z: z.writestr(u.APP+"/../fora.txt","x")
++        self.m.update(bytes=self.z.stat().st_size,sha256=u.sha(self.z)); self.sign()
++        with self.assertRaisesRegex(ValueError,"Caminho proibido"): self.run_update()
++        self.assert_old()
++    def test_config_local_desconhecida_bloqueia(self):
++        (self.active/"personalizado.json").write_text("{}")
++        with self.assertRaisesRegex(ValueError,"Arquivo local"): self.run_update()
++        self.assert_old()
++    def test_chave_incorreta(self):
++        with self.assertRaisesRegex(ValueError,"Chave pública"):
++            u.update(self.channel,self.key,"0"*64,self.app,self.support,self.state,Path(sys.executable),
++                     arch="teste",closed=lambda:None,probe_fn=lambda *a:None)
++        self.assert_old()
++    def test_pacote_mais_antigo(self):
++        info=self.app/"Contents/Info.plist"
++        v=plistlib.loads(info.read_bytes()); v["CFBundleShortVersionString"]="0.2.8"; info.write_bytes(plistlib.dumps(v))
++        self.assertEqual(self.run_update()["estado"],"atualizado_ou_mais_novo")
++        self.assertEqual(u.tree_hash(self.livros),self.before)
++    def test_falha_de_saude_isolada(self):
++        def fail(*a): raise RuntimeError("saude")
++        with self.assertRaisesRegex(RuntimeError,"saude"): self.run_update(probe_fn=fail)
++        self.assert_old()
++
++if __name__=="__main__":
++    unittest.main()
+--- /dev/null
++++ b/docs/INSTALADOR_UNIVERSAL_BIBLIO.md
+@@ -0,0 +1,122 @@
++# Instalador universal / atualizador v1 — piloto macOS (01/01/2027)
++
++## Estado, limites e decisão
++O contrato ADR-002 tem um núcleo comum e adaptadores de plataforma. Esta etapa
++entrega o **candidato do atualizador macOS**, o fluxo de liberação assinada e
++uma mudança de launcher **somente em fonte** para o próximo build. Não é
++uma release operacional, não foi instalado nenhum agente nesta sessão e
++não há canal de produção assinado. O 0.2.7 anterior continua intacto,
++candidato, sem homologação operacional; seu instalador específico foi
++corrigido para preservar as memórias bibliográficas. O motor instalado
++no Mac principal segue 0.2.6. O outro Mac 0.2.2 não está acessível.
++
++O caminho para todos os motores é uma única migração inicial segura,
++não reinstalação versão por versão. Versão legada sem trava compartilhada
++requer **um único comando interativo** com aplicativo fechado e compromisso
++de não o abrir até concluir. Depois, o agente independente pode atualizar
++automaticamente a cada 15 minutos, quando o app e servidor estiverem
++fechados. Isso evita interromper OCR, IA, revisão, envio ou limpeza.
++Não termina processos automaticamente. Se o usuário abrir o launcher
++novo enquanto há troca, ele não inicia ferramentas, dados nem servidor.
++Se faltar a prova de versão/esquema, compatibilidade, dependências ou
++permissão, não atualiza. Não se declara compatibilidade com versão jamais
++testada. Windows: adaptador, launcher, runtime dedicado e MSI/EXE ainda
++precisam construção/teste em Windows real; **não executar o Mac no Windows**.
++
++## Arquivos
++- `scripts/atualizador_universal.py`: inventário, validação de canal/pacote,
++  teste isolado de saúde, transação de instalação e recuperação, recibos,
++  cadastro explícito de LaunchAgent. Sem chamada de cadastro de documentos.
++- `scripts/INSTALADOR_UNIVERSAL_BIBLIO.command`: interface de entrada.
++  Sem argumentos, apenas inventário; não instala.
++- `scripts/preservar_memorias_biblio.py`: mescla, sem perda de entradas
++  aprendidas, campos e contagens; esquema diferente bloqueia instalação.
++- `scripts/publicar_release_biblio.py`: gerar ZIP e manifesto assinado em
++  pasta nova, após evidência de homologação. Não gera chave, nem publica
++  candidato automaticamente. A chave privada externa não deve entrar em
++  backups de entrega nem GitHub.
++- `scripts/test_atualizador_universal.py`: regressões isoladas; chaves
++  transitórias de teste (não são chave de produção).
++- `docs/patches/launcher-atualizacao-v1.patch`: patch de próxima versão
++  (base embalagem 0.2.7). Guarda de inicialização via flock compartilhado
++  e recusa de abrir se houver transação incompleta; preserva documentação
++  local e todas as estruturas de memória ao abrir. Não aplicado ao
++  binário candidato 0.2.7; requer novo build, versão, hashes e homologação.
++
++## Segurança
++Canal operacional separado de `motor-homologado` (somente simulação).
++Manifesto `release.json` + assinatura RSA/SHA-256 `release.sig`, arquivo ZIP
++e SHA-256/tamanho assinados, release/arquitetura/origens/estratégia de dados,
++chave pública fixada por fingerprint verificado fora do canal. Não recebe
++chave do manifesto. Cópia antes de verificação, extração segura sem links,
++limites de tamanho, verificação do identificador, versão e manifesto de
++todo o motor, teste HTTP real em biblioteca temporária sem monitor/IA/API.
++Dispensa downgrades, arquivos desconhecidos mutáveis bloqueiam, origens
++explicitamente testadas por release, sem migração destrutiva.
++Primeira instalação possível no piloto **somente em máquina já dotada de
++runtime funcional e release comprovada para instalação limpa**.
++
++Preserva a pasta `livros` e todas as configurações externas ao bundle,
++sem mover/remover PDFs, nem alterar IDs, revisões, filas e evidências.
++Inventaria nomes/tamanhos, confere SHA-256 de dados estruturados e salva
++cópias privadas verificadas de metadados/diários e ferramentas/bundle
++anteriores. Não carrega scripts antigos desconhecidos no novo motor.
++A biblioteca completa não é copiada por esta rotina — permanece no
++local original e tem política de backup própria. O snapshot de migração
++é local e privado, não pertence ao ZIP de distribuição.
++A transação em disco precede renomeações; exceção reverte apenas código
++se o app estiver fechado; queda no meio da troca recupera código anterior
++na próxima tentativa com trava livre. Nenhuma reversão de cadastro remoto.
++Após instalar, o agente aguarda a primeira abertura com versão/runtime
++e integridade confirmados; não inicia o app ou tarefas automaticamente
++e não instala outra release enquanto esta confirmação estiver pendente.
++Recuperação de saúde pós-abertura real exige diagnóstico e reversão
++protegida se necessário; não faz rollback cego após início de tarefas.
++As cópias anteriores não são excluídas, mesmo em erro; integrar os recibos
++à política de retenção em etapa posterior, somente após estabilidade e
++backups conferidos. Em instalações com Python/CLI específicos, conferir
++runtime dedicado e launcher real; o probe usa o Python indicado no comando.
++
++## Passos para a outra máquina, outra conta ou voluntário Mac
++1. Abrir a pasta local correta do projeto; sincronizar/conferir a última
++   continuidade pelo Dropbox/GitHub e os recibos; não substituir a pasta
++   existente nem o acervo por um ZIP de distribuição.
++2. Executar **somente inventário**:
++   `./scripts/INSTALADOR_UNIVERSAL_BIBLIO.command inventariar`
++   e informar a versão, caminho, arquitetura, runtime e estado local.
++   `motor_fechado: null` significa impossibilidade de confirmar processo,
++   não autoriza instalar. Antes da migração real inventariar runtime,
++   permissões e backups privados da segunda máquina; fazer backup testado.
++3. Após homologação, novo build com guarda, assinatura e publicação
++   operacional autorizadas, obter chave pública e fingerprint de fonte
++   independente. Com o app fechado, `conferir --canal PASTA --chave PEM
++   --fingerprint SHA256 --python PYTHON` valida sem substituir.
++4. `instalar` com os mesmos parâmetros pede confirmação explícita
++   `INSTALAR` para a migração única de motor legado. Não abrir o app
++   durante esse comando. Depois abrir normalmente e conferir a saúde.
++   Se o motor antigo estiver ativo, nenhuma instalação acontece.
++5. `configurar` com os mesmos parâmetros registra o agente de 15 minutos
++   para futuras releases. No piloto, o cadastro exige release posterior
++   verificada (ou seja, preferir configurar antes da migração inicial;
++   o agente apenas informa que a migração legada exige comando manual).
++   O agente nunca aceita ramo de desenvolvimento nem downgrade. Para conflito
++   ou transação anterior, aguardar a recuperação ou executar `recuperar`
++   com aplicativo fechado; não apagar versões, travas ou journal.
++6. Logs/recibos privados: `~/Library/Application Support/Biblio Preparador/atualizador/`.
++   Guardar evidências sem publicar acervo, metadados privados ou chaves.
++7. Próxima sessão: homologar 0.2.7 principal sem repetir envios; incorporar
++   patch de guarda/memória no próximo build, homologar em cópia real 0.2.2
++   da outra estação, testar corrida de abertura/queda/retomada real,
++   padronizar runtime, criar chave operacional e canal autorizado; habilitar
++   confirmação de instalação/saúde e retenção. Só depois disponibilizar
++   distribuição Windows, que exige homologação própria.
++
++## Transferência entre contas
++A conta alternativa deve seguir o mesmo AGENTS.md e registrar cada decisão,
++teste, falha, resultado, versão, commit, recibo, próximo passo e caminho nos
++documentos canônicos, sem depender de memória privada da plataforma. Se
++estiver em outra máquina, primeiro sincronizar a última revisão verificável
++dos documentos e reconciliar alterações simultâneas (nunca sobrescrever).
++A continuidade e diário pertencem ao projeto, não à conta ChatGPT.
++A autorização/disponibilidade de acesso físico e sincronização não é
++automaticamente transferida entre contas, nem substitui teste/recibo.
+--- /dev/null
++++ b/docs/patches/launcher-atualizacao-v1.patch
+@@ -0,0 +1,113 @@
++--- a/packaging/macos/BiblioPreparador.swift
+++++ b/packaging/macos/BiblioPreparador.swift
++@@ -1,6 +1,7 @@
++ import Cocoa
++ import WebKit
++ import CryptoKit
+++import Darwin
++ 
++ let appId = "biblio-preparador-visual"
++ let defaultPort = 65087
++@@ -24,6 +25,7 @@
++     var window: NSWindow!
++     var webView: WKWebView!
++     var serverProcess: Process?
+++    private var updateGate: Int32 = -1
++     private var watchdog: Timer?
++     private var recuperandoServidor = false
++     private var encerrando = false
++@@ -98,6 +100,7 @@
++ 
++     private func prepareAndOpen() {
++         do {
+++            try acquireUpdateGate()
++             log("prepareAndOpen iniciado")
++             // Compare the embedded candidate BEFORE copying to Application
++             // Support. Never overwrite modules of an active old server.
++@@ -194,6 +197,28 @@
++         }
++     }
++ 
+++    // Partilha a trava com o atualizador fora do bundle. O app nunca
+++    // inicializa ferramentas ou servidor durante troca ou recuperação.
+++    private func acquireUpdateGate() throws {
+++        let fm = FileManager.default
+++        let parent = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+++                                appropriateFor: nil, create: true)
+++            .appendingPathComponent("Biblio Preparador/atualizador", isDirectory: true)
+++        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+++        let fd = Darwin.open(parent.appendingPathComponent("atualizador.lock").path,
+++                             O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+++        guard fd >= 0 else { throw AppError("Não foi possível conferir a trava de atualização.") }
+++        guard flock(fd, LOCK_SH | LOCK_NB) == 0 else {
+++            Darwin.close(fd)
+++            throw AppError("Atualização em andamento. Feche esta janela e abra novamente após a conclusão.")
+++        }
+++        guard !fm.fileExists(atPath: parent.appendingPathComponent("transacao.json").path) else {
+++            Darwin.close(fd)
+++            throw AppError("Atualização interrompida. Aguarde a recuperação protegida antes de abrir.")
+++        }
+++        updateGate = fd  // mantida durante toda a vida do processo
+++    }
+++
++     private func prepareSupportFolder() throws -> URL {
++         let fm = FileManager.default
++         let appSupport = try fm.url(
++@@ -223,10 +248,8 @@
++                 try installTools(from: origem, to: destino)
++                 continue
++             }
++-            if fm.fileExists(atPath: destino.path) {
++-                log("removendo: \(destino.path)")
++-                try fm.removeItem(at: destino)
++-            }
+++            // Documentos e instruções da estação não são substituídos.
+++            if fm.fileExists(atPath: destino.path) { continue }
++             log("copiando: \(origem.path) -> \(destino.path)")
++             try fm.copyItem(at: origem, to: destino)
++         }
++@@ -277,17 +300,28 @@
++             if memoryFiles.contains(src.lastPathComponent), fm.fileExists(atPath: dst.path),
++                var fresh = try JSONSerialization.jsonObject(with: Data(contentsOf: src)) as? [String:Any],
++                let previous = try JSONSerialization.jsonObject(with: Data(contentsOf: dst)) as? [String:Any] {
+++                guard (previous["versao"] as? Int) == (fresh["versao"] as? Int) else {
+++                    throw AppError("Esquema de memória incompatível: " + relative)
+++                }
+++                let seed = fresh
+++                for (key, value) in previous { fresh[key] = value }
++                 for key in ["itens", "autores", "editoras", "periodicos"] {
++-                    guard let old = previous[key] as? [[String:Any]] else { continue }
++-                    var list = fresh[key] as? [[String:Any]] ?? []
++-                    var seen = Set(try list.map { try JSONSerialization.data(withJSONObject:$0, options:.sortedKeys) })
++-                    for row in old {
++-                        let bytes = try JSONSerialization.data(withJSONObject:row, options:.sortedKeys)
+++                    guard previous[key] != nil || seed[key] != nil else { continue }
+++                    guard let old = previous[key] as? [Any], let incoming = seed[key] as? [Any] else {
+++                        throw AppError("Formato de memória incompatível: " + relative)
+++                    }
+++                    var list = old
+++                    var seen = Set(try list.map { try JSONSerialization.data(withJSONObject:$0, options:[.sortedKeys,.fragmentsAllowed]) })
+++                    for row in incoming {
+++                        let bytes = try JSONSerialization.data(withJSONObject:row, options:[.sortedKeys,.fragmentsAllowed])
++                         if seen.insert(bytes).inserted { list.append(row) }
++                     }
++                     fresh[key] = list
+++                    if fresh["total_" + key] != nil { fresh["total_" + key] = list.count }
++                 }
++                 try JSONSerialization.data(withJSONObject:fresh, options:[.sortedKeys,.prettyPrinted]).write(to:dst, options:.atomic)
+++            } else if memoryFiles.contains(src.lastPathComponent), fm.fileExists(atPath: dst.path) {
+++                throw AppError("Memória local não reconhecida: " + relative)
++             } else if !fm.contentsEqual(atPath: src.path, andPath: dst.path) {
++                 try Data(contentsOf: src).write(to: dst, options: .atomic)
++                 let attrs = try fm.attributesOfItem(atPath: src.path)
++--- a/packaging/macos/build_app.sh
+++++ b/packaging/macos/build_app.sh
++@@ -88,6 +88,8 @@
++   <string>BiblioPreparador</string>
++   <key>CFBundleIconFile</key>
++   <string>BiblioPreparadorIcon.icns</string>
+++  <key>BiblioUpdateGateVersion</key>
+++  <integer>1</integer>
++   <key>CFBundleIdentifier</key>
++   <string>br.org.pibcuritiba.biblio-preparador</string>
++   <key>CFBundleInfoDictionaryVersion</key>
+--- a/scripts/instalar_candidato_027.py
++++ b/scripts/instalar_candidato_027.py
+@@ -12,6 +12,7 @@
+ from datetime import datetime
+ 
+ import instalar_candidato_025 as base
++from preservar_memorias_biblio import preservar_memorias
+ 
+ OLD="ca21066defffafb401ae372e5e24039d56ca2531cf36e62017c0d601e947859b"
+ NEW="1dc35d7c5a57ae483a3d2494827a11c7ead29bbf2bc2862484e19fa6b0b09e7b"
+@@ -148,6 +149,7 @@
+             raise RuntimeError("Instalação anterior pendente; preservar.")
+         subprocess.run(["/usr/bin/ditto",str(new),str(app_temp)],check=True)
+         subprocess.run(["/usr/bin/ditto",str(new/base.PACKAGE),str(tools_temp)],check=True)
++        memorias=preservar_memorias(active,tools_temp)
+         base.confirmar_integridade(v,candidato/"99-FERRAMENTAS",app_temp/base.PACKAGE,NEW)
+         base.confirmar_integridade(v,candidato/"99-FERRAMENTAS",tools_temp,NEW)
+         try:
+@@ -172,7 +174,7 @@
+             raise
+         r={"estado":"pacote_e_fontes_instalados_saude_pendente","versao_app":"0.2.7",
+            "motor_sha256":NEW,"versao_motor":NEW_RUNTIME,"backup_anterior":str(backup),
+-           "diarios_preservados":len(controle),"registrado_em":base.data(),
++           "diarios_preservados":len(controle),"memorias_preservadas":memorias,"registrado_em":base.data(),
+            "envios_reais_de_teste":False,"testes_sinteticos_aprovados":167}
+         base.salvar(receipt,r,novo=True)
+     # Abrir só depois de liberar a trava operacional. Nenhum novo cadastro
