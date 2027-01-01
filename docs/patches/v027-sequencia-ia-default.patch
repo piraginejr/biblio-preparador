@@ -1,0 +1,156 @@
+--- a/99-FERRAMENTAS/consultar_claude.py
++++ b/99-FERRAMENTAS/consultar_claude.py
+@@ -140,12 +140,14 @@
+ 
+ def status():
+     cfg = configuracao()
+-    lista = lista_modelos() if cfg.get('cadeia_reserva') else {}
++    # A sequência é padrão para IA autorizada. Preservar desligamento explícito.
++    cadeia = cfg.get('cadeia_reserva', True) is True
++    lista = lista_modelos() if cadeia else {}
+     return {'ativo': bool(configuracao().get('ativo')) and os.environ.get('BIBLIO_CLAUDE') != '0',
+             'cli_disponivel': bool(binario()), 'modelo': MODELO,
+             'gemini_reserva': bool(configuracao().get('gemini_reserva')),
+             'modelo_reserva': MODELO_GEMINI,
+-            'cadeia_reserva': bool(cfg.get('cadeia_reserva')),
++            'cadeia_reserva': cadeia,
+             'modelos_disponiveis': lista.get('modelos', []),
+             'modelos_nao_diretos': lista.get('outros', []),
+             'lista_modelos_verificada_em': lista.get('verificado_em'),
+@@ -160,6 +162,8 @@
+         raise RuntimeError('Instale o Antigravity CLI oficial (agy) e conecte sua conta antes de ativar.')
+     cfg = configuracao()
+     cfg.update(ativo=ativo, modelo=MODELO, consentimento_paginas_nuvem_em=time.time())
++    if ativo:
++        cfg.setdefault('cadeia_reserva', True)
+     _gravar(pasta_config() / 'config.json', cfg)
+     return status()
+ 
+@@ -384,7 +388,10 @@
+         if contexto and (contexto.get('revisao_manual_aprovada') or contexto.get('id_remoto')):
+             return {'estado': 'preservado', 'motivo': 'decisão humana ou cadastro confirmado'}
+         lista = lista_modelos(atualizar=True)
+-        modelos = lista.get('modelos') or [MODELO]
++        modelos = lista.get('modelos') or [MODELO, MODELO_GEMINI]
++        if not lista.get('modelos'):
++            print('  Lista de modelos indisponível; usando Claude e Gemini de reserva conhecidos.', flush=True)
++        print(f'  Sequência automática: {len(modelos)} modelo(s) autorizado(s).', flush=True)
+         tentativas = []
+         resultado = {}
+         for modelo in modelos:
+@@ -398,7 +405,9 @@
+                     or resultado.get('tipo_falha') == 'autenticacao'
+                     or resultado.get('motivo') in ('Antigravity CLI não instalado', 'nenhuma página disponível')):
+                 break
+-            print('  Modelo indisponível; passando ao próximo modelo autorizado.', flush=True)
++            print(f'  {modelo}: {resultado.get("tipo_falha") or resultado.get("estado")}; ' +
++                  ('passando ao próximo modelo autorizado.' if modelo != modelos[-1] else
++                   'sequência esgotada; pendência preservada.'), flush=True)
+         resultado['tentativas_modelos'] = tentativas
+         resultado['cadeia_reserva'] = True
+         return resultado
+--- a/99-FERRAMENTAS/biblio_app_visual.py
++++ b/99-FERRAMENTAS/biblio_app_visual.py
+@@ -145,7 +145,8 @@
+   <header>
+     <div><h1>Biblio Preparador <span class="versao-app">v__BIBLIO_VERSAO_APP__</span></h1>
+       <small id="versaoMotor">Motor ativo: __BIBLIO_VERSAO_MOTOR__</small>
+-      <small id="biblioteca">carregando biblioteca…</small></div>
++      <small id="biblioteca">carregando biblioteca…</small>
++      <small id="iaEstadoGlobal" role="status">IA: consultando estado…</small></div>
+     <button class="secondary" onclick="carregarStatus()">atualizar estado</button>
+   </header>
+   <nav class="flow">
+@@ -194,11 +195,11 @@
+         <div class="panel">
+           <h2>Preparar lote</h2>
+           <details><summary>IA — leitura assistida dos pendentes</summary>
+-            <p>Páginas selecionadas (capa, rosto e créditos) serão analisadas pelos modelos autorizados do Antigravity.
++            <p>Páginas selecionadas (capa, rosto e créditos) serão analisadas pelos modelos autorizados do Antigravity, em sequência automática por padrão.
+             Usa os limites da conta conectada; não envia o livro completo nem substitui sua revisão.</p>
+             <p id="claudeEstado">consultando configuração…</p>
+-            <div class="actions"><button class="secondary" onclick="configurarClaude(true)">ativar Claude</button>
+-              <button class="secondary" onclick="configurarClaude(false)">desativar Claude</button>
++            <div class="actions"><button class="secondary" onclick="configurarClaude(true)">autorizar IA automática</button>
++              <button class="secondary" onclick="configurarClaude(false)">desativar IA</button>
+               <button class="secondary" onclick="configurarGemini(true)">ativar Gemini de reserva</button>
+               <button class="secondary" onclick="configurarGemini(false)">desativar Gemini de reserva</button>
+               <button class="secondary" onclick="configurarCadeia(true)">ativar sequência de modelos</button>
+@@ -422,6 +423,10 @@
+   $('statusTexto').textContent = data.status;
+   $('statusFinal').textContent = data.status;
+   const ia = await api('/api/claude');
++  renderEstadoIA(ia);
++}
++function renderEstadoIA(ia){
++  $('iaEstadoGlobal').textContent = !ia.ativo ? 'IA: desativada' : (ia.cadeia_reserva ? 'IA: sequência automática ativa' : 'IA: sequência desativada');
+   $('claudeEstado').textContent = `${ia.ativo ? 'Ativo' : 'Desativado'} — ${ia.modelo}. ` +
+     `Gemini de reserva: ${ia.gemini_reserva ? 'ativado' : 'desativado'}. ` +
+     `Sequência: ${ia.cadeia_reserva ? 'ativada' : 'desativada'}. ` +
+@@ -430,20 +435,17 @@
+ }
+ async function configurarClaude(ativo){
+   try {
+-    await api('/api/claude', {ativo});
+-    await carregarStatus();
++    renderEstadoIA(await api('/api/claude', {ativo}));
+   } catch(e) { alert('Não foi possível configurar o Claude: ' + e.message); }
+ }
+ async function configurarGemini(ativo){
+   try {
+-    await api('/api/claude', {gemini_reserva:ativo});
+-    await carregarStatus();
++    renderEstadoIA(await api('/api/claude', {gemini_reserva:ativo}));
+   } catch(e) { alert('Não foi possível configurar a reserva: ' + e.message); }
+ }
+ async function configurarCadeia(ativo){
+   try {
+-    await api('/api/claude', {cadeia_reserva:ativo});
+-    await carregarStatus();
++    renderEstadoIA(await api('/api/claude', {cadeia_reserva:ativo}));
+   } catch(e) { alert('Não foi possível configurar a sequência: ' + e.message); }
+ }
+ async function acao(nome){
+--- a/99-FERRAMENTAS/test_v026_automacao.py
++++ b/99-FERRAMENTAS/test_v026_automacao.py
+@@ -11,6 +11,40 @@
+ import via_expressa_limpeza as limpeza
+ 
+ class CadeiaModelosTest(unittest.TestCase):
++    def test_sequencia_padrao_sem_clique_preserva_optout(self):
++        with tempfile.TemporaryDirectory() as pasta, \
++             patch.object(ia, 'pasta_config', return_value=pathlib.Path(pasta)), \
++             patch.object(ia, 'binario', return_value='/bin/agy'), \
++             patch.dict(ia.os.environ, {'BIBLIO_CLAUDE': '1'}):
++            self.assertFalse(ia.status()['ativo'])
++            self.assertTrue(ia.status()['cadeia_reserva'])
++            # Instalação antiga já autorizada sem a chave da sequência.
++            ia._gravar(pathlib.Path(pasta)/'config.json', {'ativo': True})
++            self.assertTrue(ia.status()['cadeia_reserva'])
++            ia.configurar(True)
++            self.assertTrue(ia.configuracao()['cadeia_reserva'])
++            ia.configurar_cadeia(False)
++            ia.configurar(False)
++            ia.configurar(True)
++            self.assertFalse(ia.status()['cadeia_reserva'])
++
++    def test_sequencia_padrao_sem_lista_nao_para_no_claude(self):
++        with patch.object(ia, 'status', return_value={'ativo': True, 'cadeia_reserva': True}), \
++             patch.object(ia, 'lista_modelos', return_value={}), \
++             patch.object(ia, '_analisar_modelo', side_effect=[
++                  {'estado': 'falha', 'tipo_falha': 'cota'},
++                  {'estado': 'revisão assistida', 'modelo': ia.MODELO_GEMINI}]) as analisar:
++            r = ia.analisar('pdf', [])
++        self.assertEqual([c.args[5] for c in analisar.call_args_list], [ia.MODELO, ia.MODELO_GEMINI])
++        self.assertEqual(r['modelo'], ia.MODELO_GEMINI)
++        self.assertEqual(len(r['tentativas_modelos']), 2)
++
++    def test_interface_estado_global_e_resposta_imediata(self):
++        texto = (pathlib.Path(__file__).parent/'biblio_app_visual.py').read_text()
++        self.assertIn('id="iaEstadoGlobal"', texto)
++        self.assertIn('IA: sequência automática ativa', texto)
++        self.assertIn("renderEstadoIA(await api('/api/claude', {cadeia_reserva:ativo}));", texto)
++
+     def test_lista_real_tsv_prioriza_modelos_diretos(self):
+         txt = """gemini-4-hydrogen-low\tGemini Hydrogen (Low)
+ claude-opus-5-5-high\tClaude Opus 5.5 (High)
