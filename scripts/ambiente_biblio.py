@@ -436,7 +436,7 @@ def snapshot(backups=BACKUPS, home=None):
     return resultados
 
 
-def restaurar(arquivo, destino):
+def restaurar(arquivo, destino, *, limite_bytes=8 * 1024**3, limite_membros=150_000):
     """Restaura somente arquivo conhecido e verificado para pasta nova."""
     marca = arquivo.with_name(arquivo.name + ".sha256")
     partes = marca.read_text(encoding="utf-8").strip().split(maxsplit=1)
@@ -448,7 +448,15 @@ def restaurar(arquivo, destino):
     temp = Path(tempfile.mkdtemp(dir=destino.parent, prefix=".restaurando-"))
     try:
         with tarfile.open(arquivo, "r:gz") as t:
-            membros = t.getmembers()
+            membros = []
+            total = 0
+            for membro in t:
+                total += membro.size
+                if len(membros) >= limite_membros or total > limite_bytes:
+                    raise ValueError("camada excede limites de extração")
+                membros.append(membro)
+            if total > shutil.disk_usage(temp).free:
+                raise ValueError("espaço insuficiente para restaurar camada")
             if len({m.name for m in membros}) != len(membros):
                 raise ValueError("nomes duplicados")
             manifesto = json.load(t.extractfile("MANIFESTO.json"))
