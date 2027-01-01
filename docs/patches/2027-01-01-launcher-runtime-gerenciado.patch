@@ -1,0 +1,193 @@
+--- a/packaging/macos/BiblioPreparador.swift
++++ b/packaging/macos/BiblioPreparador.swift
+@@ -277,6 +277,18 @@
+                 throw AppError("O arquivo \(name) não corresponde à versão empacotada. Reinstale o pacote atualizado.")
+             }
+         }
++        if Bundle.main.object(forInfoDictionaryKey: "BiblioRuntimeID") != nil {
++            for (name, key) in [("vision-ocr", "BiblioVisionOcrSHA256"),
++                                ("vision-barcode", "BiblioVisionBarcodeSHA256")] {
++                let helper = tools.appendingPathComponent(name)
++                guard let expected = Bundle.main.object(forInfoDictionaryKey: key) as? String,
++                      FileManager.default.isExecutableFile(atPath: helper.path),
++                      SHA256.hash(data: try Data(contentsOf: helper))
++                        .map({ String(format: "%02x", $0) }).joined() == expected else {
++                    throw AppError("Auxiliar Apple Vision inválido: \(name)")
++                }
++            }
++        }
+         log("Motor verificado: \(manifest["versao"] ?? "")")
+     }
+ 
+@@ -369,14 +381,50 @@
+ 
+     private func startServer(tools: URL, livros: URL, port: Int) throws {
+         let process = Process()
+-        process.executableURL = try findPython()
++        var environment = ProcessInfo.processInfo.environment
++        if let id = Bundle.main.object(forInfoDictionaryKey: "BiblioRuntimeID") as? String {
++            guard id.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
++                throw AppError("Identificação do ambiente instalado inválida.")
++            }
++            let runtime = tools.deletingLastPathComponent().deletingLastPathComponent()
++                .appendingPathComponent("runtime-gerenciado", isDirectory: true)
++                .appendingPathComponent(id, isDirectory: true)
++            let python = runtime.appendingPathComponent("operacional/bin/python3.12")
++            let rclone = runtime.appendingPathComponent("cli/rclone")
++            let soffice = runtime.appendingPathComponent(
++                "libreoffice/distribuicao/libreoffice/LibreOfficeDev.app/Contents/MacOS/soffice")
++            let fm = FileManager.default
++            guard fm.fileExists(atPath: runtime.appendingPathComponent("runtime.json").path),
++                  [python, rclone, soffice].allSatisfy({ fm.isExecutableFile(atPath: $0.path) }) else {
++                throw AppError("Ambiente dedicado incompleto. Reexecute a verificação do instalador.")
++            }
++            let bins = ["bin", "poppler/distribuicao/bin", "operacional/bin", "cli"].map {
++                runtime.appendingPathComponent($0).path
++            }
++            process.executableURL = python
++            environment["PATH"] = (bins + [soffice.deletingLastPathComponent().path,
++                "/usr/bin", "/bin", "/usr/sbin", "/sbin"]).joined(separator: ":")
++            environment["PYTHONPATH"] = nil
++            environment["PYTHONHOME"] = nil
++            environment["PYTHONNOUSERSITE"] = "1"
++            environment["BIBLIO_RUNTIME_GERENCIADO"] = id
++            environment["BIBLIO_RCLONE"] = rclone.path
++            environment["BIBLIO_SOFFICE"] = soffice.path
++            environment["TESSDATA_PREFIX"] = runtime.appendingPathComponent("operacional/share/tessdata").path
++            environment["PYTHONTZPATH"] = runtime.appendingPathComponent("operacional/share/zoneinfo").path
++            let agy = runtime.appendingPathComponent("agy/agy")
++            if fm.isExecutableFile(atPath: agy.path) {
++                environment["BIBLIO_ANTIGRAVITY_CLI"] = agy.path
++            }
++        } else {
++            process.executableURL = try findPython()
++        }
+         process.currentDirectoryURL = tools
+         process.arguments = [
+             "biblio_app_visual.py",
+             "--raiz", livros.path,
+             "--porta", String(port),
+         ]
+-        var environment = ProcessInfo.processInfo.environment
+         environment["PYTHONPYCACHEPREFIX"] = "/private/tmp/biblio-pycache"
+         environment["PYTHONWARNINGS"] = "ignore:urllib3 v2 only supports OpenSSL"
+         process.environment = environment
+--- a/packaging/macos/build_app.sh
++++ b/packaging/macos/build_app.sh
+@@ -25,7 +25,11 @@
+ APP_NAME="Biblio Preparador"
+ APP_VERSION="$(PYTHONPYCACHEPREFIX=/private/tmp/biblio-pycache python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["versao_app"])' "$ROOT/99-FERRAMENTAS/app-versao.json")"
+ [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Versão inválida"; exit 1; }
+-APP_BUNDLE="$ROOT/dist/$APP_NAME.app"
++APP_BUNDLE="${BIBLIO_APP_DEST:-$ROOT/dist/$APP_NAME.app}"
++RUNTIME_ID="${BIBLIO_RUNTIME_ID:-}"
++if [[ -n "$RUNTIME_ID" && ! "$RUNTIME_ID" =~ ^[a-f0-9]{64}$ ]]; then
++  echo "Identificação do runtime inválida"; exit 1
++fi
+ CONTENTS="$APP_BUNDLE/Contents"
+ MACOS="$CONTENTS/MacOS"
+ RESOURCES="$CONTENTS/Resources"
+@@ -63,7 +67,9 @@
+     -cf - .) | (cd "$destino" && tar -xf -)
+ }
+ 
+-rm -rf "$APP_BUNDLE"
++if [[ -e "$APP_BUNDLE" || -L "$APP_BUNDLE" ]]; then
++  echo "Destino já existe; informe BIBLIO_APP_DEST apontando para um novo pacote."; exit 1
++fi
+ mkdir -p "$MACOS" "$PACKAGE_BASE"
+ 
+ ICON_WORK="/private/tmp/BiblioPreparadorIcon.iconset"
+@@ -109,6 +115,9 @@
+ </dict>
+ </plist>
+ PLIST
++if [[ -n "$RUNTIME_ID" ]]; then
++  /usr/libexec/PlistBuddy -c "Add :BiblioRuntimeID string $RUNTIME_ID" "$CONTENTS/Info.plist"
++fi
+ 
+ SWIFT_CACHE="/private/tmp/biblio-swift-cache"
+ mkdir -p "$SWIFT_CACHE"
+@@ -125,6 +134,20 @@
+ 
+ copiar_limpo "$ROOT/99-FERRAMENTAS" "$PACKAGE_BASE/99-FERRAMENTAS"
+ copiar_limpo "$ROOT/docs" "$PACKAGE_BASE/docs"
++if [[ -n "$RUNTIME_ID" ]]; then
++  for identificador in ocr barcode; do
++    auxiliar="$PACKAGE_BASE/99-FERRAMENTAS/vision-$identificador"
++    CLANG_MODULE_CACHE_PATH="$SWIFT_CACHE/clang" \
++    MODULE_CACHE_DIR="$SWIFT_CACHE/modules" \
++    xcrun swiftc -module-cache-path "$SWIFT_CACHE/modules" \
++      -O -target arm64-apple-macosx12.0 "$auxiliar.swift" -o "$auxiliar"
++    resumo="$(shasum -a 256 "$auxiliar" | cut -d ' ' -f1)"
++    if [[ "$identificador" == ocr ]]; then campo=BiblioVisionOcrSHA256
++    else campo=BiblioVisionBarcodeSHA256
++    fi
++    /usr/libexec/PlistBuddy -c "Add :$campo string $resumo" "$CONTENTS/Info.plist"
++  done
++fi
+ PYTHONPYCACHEPREFIX=/private/tmp/biblio-pycache python3 \
+   "$ROOT/packaging/macos/verificar_motor.py" "$PACKAGE_BASE/99-FERRAMENTAS" --gerar
+ PYTHONPYCACHEPREFIX=/private/tmp/biblio-pycache python3 \
+--- a/99-FERRAMENTAS/biblio_app_service.py
++++ b/99-FERRAMENTAS/biblio_app_service.py
+@@ -35,6 +35,9 @@
+     qpdf e ghostscript, ficam invisíveis para o preparo de OCR e capas.
+     """
+     env = os.environ.copy()
++    if env.get("BIBLIO_RUNTIME_GERENCIADO"):
++        env.setdefault("PYTHONPYCACHEPREFIX", "/private/tmp/biblio-pycache")
++        return env
+     caminhos = [
+         str(pathlib.Path(PYTHON).parent),
+         "/opt/homebrew/bin",
+@@ -103,9 +106,12 @@
+         print("vision-ocr.swift não encontrado; OCR Apple Vision indisponível.")
+         return 1
+     if binario.is_file() and os.access(binario, os.X_OK):
+-        if binario.stat().st_mtime >= fonte.stat().st_mtime:
++        if os.environ.get("BIBLIO_RUNTIME_GERENCIADO") or binario.stat().st_mtime >= fonte.stat().st_mtime:
+             print("Apple Vision OCR já preparado.")
+             return 0
++    if os.environ.get("BIBLIO_RUNTIME_GERENCIADO"):
++        print("Auxiliar Apple Vision não veio no pacote. Verifique o instalador.")
++        return 1
+ 
+     compilador = shutil.which("xcrun", path=ambiente_app()["PATH"])
+     if compilador:
+--- a/99-FERRAMENTAS/preparar-livros.py
++++ b/99-FERRAMENTAS/preparar-livros.py
+@@ -1432,9 +1432,13 @@
+ 
+ def _auxiliar_codigo_barras():
+     """Localiza ou compila uma vez o leitor nativo; falha sem travar o lote."""
++    if sys.platform != "darwin":
++        return None  # o leitor Python/OpenCV é portátil
+     pasta = pathlib.Path(__file__).resolve().parent
+     fonte = pasta / "vision-barcode.swift"
+     binario = pasta / "vision-barcode"
++    if os.environ.get("BIBLIO_RUNTIME_GERENCIADO"):
++        return binario if binario.is_file() and os.access(binario, os.X_OK) else None
+     if not fonte.is_file():
+         return None
+     if (not binario.is_file()
+--- a/99-FERRAMENTAS/apple-vision-ocr-plugin.py
++++ b/99-FERRAMENTAS/apple-vision-ocr-plugin.py
+@@ -187,11 +187,12 @@
+ 
+     @staticmethod
+     def generate_hocr(input_file, output_hocr, output_text, options):
+-        try:
+-            caixas, largura, altura, dpi = reconhecer(input_file)
+-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+-            LOGGER.info("Apple Vision indisponível nesta página: %s", exc)
+-            caixas = []
++        caixas = []
++        if platform.system() == "Darwin":
++            try:
++                caixas, largura, altura, dpi = reconhecer(input_file)
++            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
++                LOGGER.info("Apple Vision indisponível nesta página: %s", exc)
+         if not caixas:
+             caixas = caixas_rapidocr(input_file)
+             if caixas:
