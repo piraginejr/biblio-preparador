@@ -38,7 +38,7 @@ def settings(root):
     key=(root/"ancora.xml").read_bytes()
     return d, key
 
-def start(root,pilot):
+def start(root,pilot,*,abrir_browser=True):
     with gate(root):
         d,key=settings(root)
         state=read_current(root)
@@ -60,9 +60,18 @@ def start(root,pilot):
         if pilot:
             safe=root/"perfil-teste"; (safe/"Temp").mkdir(parents=True,exist_ok=True)
             env=ambiente_windows(slot,safe)
-            # Piloto não inicia servidor/monitor nem acessa remoto; prova de capacidades.
-            return diagnostico_windows(slot)
+            # Perfil piloto próprio e servidor somente leitura, sem monitor.
+            data=root/"dados/livros"; data.mkdir(parents=True,exist_ok=True)
+            memories=root/"dados/memorias"; memories.mkdir(exist_ok=True)
+            env["BIBLIO_MEMORIAS_DIR"]=str(memories)
+            env["BIBLIO_PILOTO_SEM_REDE"]="1"
+            os.environ.clear();os.environ.update(env)
+            sys.dont_write_bytecode=True
+            from piloto_local import abrir
+            return abrir(motor,data,abrir_browser=abrir_browser)
         data=root/"dados/livros"; data.mkdir(parents=True,exist_ok=True)
+        memories=root/"dados/memorias"; memories.mkdir(exist_ok=True)
+        env["BIBLIO_MEMORIAS_DIR"]=str(memories)
         os.environ.clear(); os.environ.update(env)
         sys.dont_write_bytecode=True; sys.path.insert(0,str(motor))
         sys.argv=[str(motor/"biblio_app_visual.py"),"--raiz",str(data),"--abrir"]
@@ -73,6 +82,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("acao",choices=["instalar","atualizar","reverter","abrir","diagnostico"])
     p.add_argument("--ensaio",action="store_true")
+    p.add_argument("--sem-abrir",action="store_true")
     p.add_argument("--canal",type=Path); p.add_argument("--chave",type=Path); p.add_argument("--fingerprint")
     a=p.parse_args(); root=roots(a.ensaio)
     if a.acao=="instalar":
@@ -90,7 +100,7 @@ def main():
         d,key=settings(root)
         result=(install(root,Path(d["canal"]),key,d["fingerprint"],a.ensaio,gate,diagnostico_windows)
                 if a.acao=="atualizar" else rollback(root,key,d["fingerprint"],a.ensaio,gate,diagnostico_windows))
-    elif a.acao=="abrir": result=start(root,a.ensaio)
+    elif a.acao=="abrir": result=start(root,a.ensaio,abrir_browser=not a.sem_abrir)
     else:
         st=read_current(root)
         result=diagnostico_windows(root/"versoes"/st["slot"])
