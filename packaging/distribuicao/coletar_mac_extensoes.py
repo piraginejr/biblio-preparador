@@ -39,6 +39,7 @@ def main():
         if len(candidates)!=1: raise ValueError("ebook-convert dedicado não identificado")
         exe=candidates[0]
         src=out/"origem.txt"; dst=out/"origem.epub";src.write_text("Biblio Preparador: teste local de conversão.",encoding="utf8")
+        (out/"perfil").mkdir(exist_ok=True)
         subprocess.run([exe,src,dst],check=True,timeout=120,env={**env,"HOME":str(out/"perfil")})
         if not dst.is_file() or not dst.stat().st_size: raise ValueError("conversão não gerou EPUB")
         result["calibre"]={"versao":cask["version"],"url":cask["url"],"artefato_sha256":cask["sha256"],"conversao":True}
