@@ -27,6 +27,12 @@ jobs:
           Push-Location packaging/windows
           try { python -B -m unittest -v test_transacao test_gate_nativo test_piloto_local }
           finally { Pop-Location }
+      - name: Provar inventário de wheels
+        shell: pwsh
+        run: |
+          Push-Location packaging/distribuicao
+          try { python -B -m unittest -v test_coletar_python }
+          finally { Pop-Location }
       - name: Coletar e conferir runtime Windows em pasta descartável
         shell: pwsh
         run: python -B packaging/windows/coletar_runtime.py --saida "$env:RUNNER_TEMP/biblio-runtime-win"
