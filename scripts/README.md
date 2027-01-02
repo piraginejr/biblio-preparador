@@ -112,6 +112,22 @@ não substitui nenhuma cópia. Conferir `backups/recibos/continuidade.json`, has
 dos destinos e confirmação independente da nuvem Dropbox. A geração de conteúdo
 continua sendo responsabilidade do desenvolvedor, não do serviço de cópia.
 
+### Prioridade à revisão atual e retomada de histórico (02/01/2027)
+
+O agente tenta primeiro a cópia imutável de SHA da **revisão atual** e confere
+a revisão anterior do documento estável. Se ambas estiverem verificadas e
+não houver conflito, atualiza a cópia estável antes de retentar o restante
+do histórico. Uma revisão antiga momentaneamente inacessível não impede
+a replicação de um checkpoint novo. Cada pendência permanece no recibo;
+`estado=verificado` exige a cópia estável E todo o histórico verificados.
+Os campos `copia_atual`, `revisao_atual_historico`,
+`historico_verificado` e `historico_pendentes` distinguem essas provas.
+Um destino estável que contém continuação mais recente (a origem está
+defasada e é prefixo do destino) não é rebaixado; edição desconhecida e
+histórico divergente também são preservados. Em conflito, reconciliar
+documentos entre contas antes de continuar. O histórico imutável do
+checkpoint pode existir mesmo se a cópia estável estiver pendente.
+
 ## Backups privados da Via Expressa
 
 Snapshots verificados de fichas integrais, manifesto, validação e recibos de
