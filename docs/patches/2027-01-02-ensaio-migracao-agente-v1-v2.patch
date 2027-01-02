@@ -1,0 +1,420 @@
+--- /dev/null
++++ b/scripts/migrar_agente_v1_v2_bancada.py
+@@ -0,0 +1,159 @@
++#!/usr/bin/env python3
++"""Prova do algoritmo de transição de agente v1→v2, somente árvore de bancada.
++Não registra/desregistra LaunchAgent real, não abre motor, não altera canal,
++não precisa da chave privada de publicação. Não executar em HOME real.
++"""
++import fcntl
++import hashlib
++import json
++import os
++from pathlib import Path
++import plistlib
++import re
++import shutil
++import tempfile
++import uuid
++
++ENTRY = "atualizador_universal.py"
++LABEL = "br.org.pibcuritiba.biblio.atualizador"
++V1 = "9e6d1d5b3542735bf3d727d231f0a6533b3cb754694795e2936d73bcd8baff09"
++V2 = "21a6843f92eb16b9ec7823e425909354fe587e26a8c541387ac44b92f4331f2c"
++COMMON = {"instalar_candidato_025.py":"9f1444b1916072f397208633208eeebf054bd6e10f7521c55415b1f38449a691",
++          "preservar_memorias_biblio.py":"375965f2e8d9ad870f0612c361d7977368764176ea0f24f908df3fb841d141d0"}
++NEW = {"runtime_gerenciado.py":"2c0180ad72a97ebd3cd8a147c31975a4d18e02a6d64dad0f54cb96952e8e6918",
++       "ambiente_biblio.py":"3fcdf06c3b470c43da2d443834585b604ef9ca7bc20a595f2c815af4fe79c993"}
++MOTOR = "1dc35d7c5a57ae483a3d2494827a11c7ead29bbf2bc2862484e19fa6b0b09e7b"
++
++def sha(p):
++    with p.open("rb") as f:
++        h=hashlib.sha256()
++        for block in iter(lambda:f.read(1024*1024),b""):
++            h.update(block)
++    return h.hexdigest()
++
++def check(p, expected):
++    if p.is_symlink() or not p.is_file() or sha(p)!=expected:
++        raise ValueError("Componente divergente: "+p.name)
++
++def sync_dir(p):
++    fd=os.open(p,os.O_RDONLY)
++    try: os.fsync(fd)
++    finally: os.close(fd)
++
++def write_new(p,data):
++    if p.is_symlink(): raise ValueError("Link não permitido")
++    with os.fdopen(os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"wb") as f:
++        f.write(data); f.flush(); os.fsync(f.fileno())
++    sync_dir(p.parent)
++
++def replace_bytes(p,data,expected):
++    # O processo coordenador deve manter a trava existente durante toda a troca.
++    if p.is_symlink() or sha(p)!=expected:
++        raise ValueError("Entrada mudou durante a troca")
++    fd,tmp=tempfile.mkstemp(prefix=".agente-",dir=p.parent)
++    try:
++        with os.fdopen(fd,"wb") as f:
++            f.write(data);f.flush();os.fsync(f.fileno())
++        if p.is_symlink() or sha(p)!=expected:raise ValueError("Entrada mudou durante staging")
++        os.replace(tmp,p)
++        sync_dir(p.parent)
++    finally:
++        Path(tmp).unlink(missing_ok=True)
++
++def local_home(home):
++    # Guarda de bancada deliberada: impedir HOME real, produção ou Dropbox.
++    home=home.resolve()
++    allowed=Path(tempfile.gettempdir()).resolve()
++    if home.name!="home" or not home.parent.name.startswith("biblio-agente-v2-lab-") or home.parent.parent!=allowed:
++        raise ValueError("Somente HOME temporário de bancada")
++    if not (home.parent/"SOMENTE_TESTE").is_file() or home==Path.home().resolve():
++        # Quando executado pelo coordenador, HOME ainda é o do operador;
++        # um processo filho de ticker pode ter HOME temporário, mas não migra.
++        raise ValueError("Bancada não identificada ou HOME corrente")
++    return home
++
++def migrate(home, candidate, verify_anchor, *, failpoint=lambda *args:None):
++    """verify_anchor: verifica assinatura/pin + motor e âncora sem iniciar app.
++    O algoritmo exige a âncora assinada 0.2.7 durante a transição.
++    Callbacks são somente para o harness. Não é ferramenta de ativação real.
++    """
++    home=local_home(home)
++    state=home/"Library/Application Support/Biblio Preparador/atualizador"
++    plist=home/"Library/LaunchAgents"/(LABEL+".plist")
++    entry=state/ENTRY
++    if state.is_symlink() or not state.is_dir() or plist.is_symlink() or not plist.is_file():
++        raise ValueError("Cadastro v1 ausente")
++    with (state/"atualizador.lock").open("r+b") as lock:
++        if (state/"atualizador.lock").is_symlink():raise ValueError("Trava é link")
++        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
++        data=plistlib.loads(plist.read_bytes())
++        args=data.get("ProgramArguments",[])
++        if len(args)!=12:raise ValueError("Agendamento divergente")
++        python=Path(args[0]);channel=Path(args[5]);key=Path(args[7]);fingerprint=args[9]
++        expected_args=[str(python),"-B",str(entry),"automatico","--canal",
++                       str(channel),"--chave",str(state/"chave-publica.pem"),
++                       "--fingerprint",fingerprint,"--python",str(python)]
++        if (args!=expected_args or data.get("Label")!=LABEL or data.get("StartInterval")!=900
++            or data.get("RunAtLoad") is not True or not python.is_absolute()
++            or not python.is_file() or not os.access(python,os.X_OK)
++            or not channel.resolve().is_relative_to(home.parent)
++            or data.get("StandardOutPath")!=str(state/"atualizador.log")
++            or data.get("StandardErrorPath")!=str(state/"atualizador-erros.log")
++            or not re.fullmatch(r"[a-f0-9]{64}",fingerprint)):
++            raise ValueError("Identidade/cadastro divergentes")
++        check(key,fingerprint)
++        if (state/"transacao.json").exists() or (state/"transacao.json").is_symlink():
++            raise ValueError("Transação do motor pendente")
++        for p in state.glob("preservado-*/recibo.json"):
++            if json.loads(p.read_bytes()).get("estado")=="instalado_saude_real_pendente":
++                raise ValueError("Motor com saúde real pendente")
++        for name,d in {ENTRY:V2,**COMMON,**NEW}.items():check(candidate/name,d)
++        for name,d in COMMON.items():check(state/name,d)
++        # Não atualizar com release disponível ou âncora trocada.
++        anchor=verify_anchor(channel,key,fingerprint,home)
++        if anchor.get("tipo")!="ancora" or anchor.get("versao")!="0.2.7" or anchor.get("motor_sha256")!=MOTOR:
++            raise ValueError("Âncora operacional não corresponde à etapa")
++        if entry.is_symlink() or not entry.is_file():raise ValueError("Entrada inválida")
++        existing=sha(entry)
++        for name,d in NEW.items():
++            p=state/name
++            if p.exists() or p.is_symlink():check(p,d)
++        if existing==V2:
++            for name,d in NEW.items():check(state/name,d)
++            return {"estado":"ja_v2_verificado","chave_preservada":True,"agendamento_preservado":True}
++        if existing!=V1:raise ValueError("Versão do atualizador não reconhecida")
++        # Backup completo dos arquivos de agente v1 antes de mudar a entrada.
++        backup=state/("agente-v1-preservado-"+uuid.uuid4().hex[:16])
++        backup.mkdir(mode=0o700)
++        for p in (entry,*(state/n for n in COMMON),key,plist):
++            blob=p.read_bytes()
++            write_new(backup/p.name,blob)
++            check(backup/p.name,hashlib.sha256(blob).hexdigest())
++        for n in NEW:
++            target=state/n
++            if not target.exists():write_new(target,(candidate/n).read_bytes())
++            check(target,NEW[n])
++        failpoint("antes_troca")
++        # Se o processo cair aqui, a entrada v1 ainda é válida. Depois do
++        # rename atômico, v2 encontra todos seus módulos já verificados.
++        swapped=False
++        try:
++            verify_anchor(channel,key,fingerprint,home)
++            check(key,fingerprint)
++            check(plist,sha(backup/plist.name))
++            replace_bytes(entry,(candidate/ENTRY).read_bytes(),V1)
++            swapped=True
++            failpoint("apos_troca")
++            check(entry,V2)
++            for name,d in NEW.items():check(state/name,d)
++            check(plist,sha(backup/plist.name));check(key,fingerprint)
++            verify_anchor(channel,key,fingerprint,home)
++        except BaseException:
++            if swapped:
++                replace_bytes(entry,(backup/ENTRY).read_bytes(),V2)
++                check(entry,V1)
++            raise
++        report={"estado":"agente_v2_preparado_bancada","backup":backup.name,
++                "chave_preservada":True,"agendamento_preservado":True}
++        write_new(backup/"recibo.json",json.dumps(report,indent=2).encode()+b"\n")
++        return report
+--- /dev/null
++++ b/scripts/testar_migracao_agente_v1_v2.py
+@@ -0,0 +1,193 @@
++#!/usr/bin/env python3
++"""Prova de integração sem launchctl real, com assinaturas efêmeras.
++Roda ticks CLI reais em HOME temporário; não toca em motor/agente produtivo.
++"""
++import fcntl
++import hashlib
++import json
++import os
++from pathlib import Path
++import plistlib
++import shutil
++import subprocess
++import sys
++import tempfile
++import zipfile
++from migrar_agente_v1_v2_bancada import *
++
++def main():
++    root,receipt=map(lambda s:Path(s).resolve(),sys.argv[1:])
++    r=root/"backups/rascunhos-desenvolvimento"
++    pilot=r/"2027-01-02-piloto-runtime-validacao"
++    src=pilot/"scripts"; oldsrc=root/"scripts"
++    if receipt.exists():raise ValueError("Recibo já existe")
++    # Somente importação de código com identidade fixada.
++    for n,d in {ENTRY:V2,**COMMON,**NEW}.items():check(src/n,d)
++    sys.path.insert(0,str(src))
++    import atualizador_universal as u
++    assert u.VERSION==2
++    report={"escopo":"bancada arm64; assinaturas efêmeras; sem agente real nem publicação"}
++    def record(n,v):
++        report[n]=v
++        receipt.write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n")
++        print(n,json.dumps(v,ensure_ascii=False),flush=True)
++    oldapp=r/"v027-retomada-automatica/dist"/u.APP
++    newapp=pilot/"build-verificado"/u.APP
++    with tempfile.TemporaryDirectory(prefix="biblio-agente-v2-lab-") as t:
++        lab=Path(t).resolve(); (lab/"SOMENTE_TESTE").touch()
++        home=lab/"home"; home.mkdir()
++        tmp=lab/"tmp";tmp.mkdir()
++        env={"HOME":str(home),"TMPDIR":str(tmp),"PATH":"/usr/bin:/bin:/usr/sbin:/sbin",
++             "PYTHONNOUSERSITE":"1","PYTHONDONTWRITEBYTECODE":"1","BIBLIO_CLAUDE":"0","BIBLIO_APPLE":"0"}
++        app=home/"Applications"/u.APP; app.parent.mkdir()
++        shutil.copytree(oldapp,app)
++        support=home/"Library/Application Support/Biblio Preparador/revista"
++        active=support/"99-FERRAMENTAS";shutil.copytree(oldapp/u.PACKAGE,active)
++        data=support/"livros";data.mkdir()
++        for n,v in {"_controle/fila.json":"[]","_controle/revisao.json":'{"decisao":"humana"}',
++                    "_controle/diario.json":'{"fixture":true}'}.items():
++            f=data/n;f.parent.mkdir(parents=True,exist_ok=True);f.write_text(v)
++        state=support.parent/"atualizador";state.mkdir()
++        (state/"atualizador.lock").touch()
++        for n,d in {ENTRY:V1,**COMMON}.items():
++            check(oldsrc/n,d);shutil.copyfile(oldsrc/n,state/n)
++        key=state/"chave-publica.pem";priv=lab/"privada-efemera.pem"
++        subprocess.run(["/usr/bin/openssl","genrsa","-out",str(priv),"2048"],check=True,env=env,capture_output=True)
++        subprocess.run(["/usr/bin/openssl","rsa","-in",str(priv),"-pubout","-out",str(key)],check=True,env=env,capture_output=True)
++        channel=lab/"canal-efemero";channel.mkdir()
++        anchor={"formato":1,"tipo":"ancora","canal":"operacional","homologado":True,"plataforma":"macos",
++                "arquiteturas":["arm64"],"min_atualizador":1,"estrategia_dados":"preservar_sem_migracao",
++                "versao":"0.2.7","origens":[],"primeira_instalacao":False,
++                "motor_sha256":MOTOR,"executavel_sha256":u.sha(app/"Contents/MacOS/BiblioPreparador")}
++        def sign(m):
++            (channel/"release.json").write_text(json.dumps(m))
++            subprocess.run(["/usr/bin/openssl","dgst","-sha256","-sign",str(priv),"-out",
++                           str(channel/"release.sig"),str(channel/"release.json")],check=True,env=env,capture_output=True)
++        sign(anchor)
++        plist=home/"Library/LaunchAgents"/(LABEL+".plist");plist.parent.mkdir()
++        python=Path(sys.executable).resolve()
++        args=[str(python),"-B",str(state/ENTRY),"automatico","--canal",str(channel),
++              "--chave",str(key),"--fingerprint",sha(key),"--python",str(python)]
++        plist.write_bytes(plistlib.dumps({"Label":LABEL,"ProgramArguments":args,
++                 "StartInterval":900,"RunAtLoad":True,"StandardOutPath":str(state/"atualizador.log"),
++                 "StandardErrorPath":str(state/"atualizador-erros.log")}))
++        initial={p:u.tree_hash(p) for p in (app,active,data)}
++        pin=sha(key);schedule=sha(plist)
++        def unchanged():
++            assert all(u.tree_hash(p)==v for p,v in initial.items())
++            assert sha(key)==pin and sha(plist)==schedule
++        def verify(ch,k,fp,h):
++            if h!=home or ch!=channel or k!=key or fp!=pin:raise AssertionError("fora da bancada")
++            with tempfile.TemporaryDirectory(dir=lab) as d:
++                m,_=u.signed_release(ch,k,fp,Path(d),"arm64")
++            if m.get("tipo")!="ancora" or m.get("versao")!="0.2.7" or m.get("motor_sha256")!=MOTOR:
++                raise ValueError("Âncora divergente")
++            u.verify_motor(app/u.PACKAGE,MOTOR);u.verify_motor(active,MOTOR)
++            if sha(app/"Contents/MacOS/BiblioPreparador")!=m["executavel_sha256"]:raise ValueError("App divergente")
++            return m
++        def tick():
++            proc=subprocess.run(args,env=env,cwd=state,capture_output=True,text=True,timeout=60)
++            if proc.returncode:return {"codigo":proc.returncode,"classe":"recusa"}
++            return {"codigo":0,**json.loads(proc.stdout.strip().splitlines()[-1])}
++        start=tick()
++        assert start["estado"]=="ancora_verificada_sem_atualizacao"
++        record("v1_tick_real",start)
++        # Trava em uso impede a migração da entrada.
++        with (state/"atualizador.lock").open("r+b") as lock:
++            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
++            try:migrate(home,src,verify)
++            except BlockingIOError:pass
++            else:raise AssertionError("Trava ignorada")
++        assert sha(state/ENTRY)==V1;unchanged()
++        record("agente_ocupado",{"troca_recusada":True})
++        # Assinatura alterada cancela antes de gravar componentes.
++        sig=channel/"release.sig";raw=sig.read_bytes();sig.write_bytes(bytes([raw[0]^1])+raw[1:])
++        try:migrate(home,src,verify)
++        except subprocess.CalledProcessError:pass
++        else:raise AssertionError("Assinatura inválida aceita")
++        sig.write_bytes(raw);assert sha(state/ENTRY)==V1;unchanged()
++        record("assinatura_adulterada",{"recusada":True})
++        # Falha imediatamente depois da troca recupera a v1.
++        def fault(step):
++            if step=="apos_troca":raise RuntimeError("FALHA_INDUZIDA")
++        try:migrate(home,src,verify,failpoint=fault)
++        except RuntimeError as err:assert str(err)=="FALHA_INDUZIDA"
++        else:raise AssertionError("Falha não injetada")
++        assert sha(state/ENTRY)==V1 and tick()["estado"]=="ancora_verificada_sem_atualizacao"
++        unchanged()
++        record("reversao",{"v1_restaurada":True,"tick_v1_ok":True,"app_dados_plist_chave_intactos":True})
++        # Migração verdadeira dos bytes do agente, não da aplicação.
++        result=migrate(home,src,verify)
++        assert result["estado"]=="agente_v2_preparado_bancada" and sha(state/ENTRY)==V2
++        unchanged();record("troca_agente",result)
++        tick2=tick()
++        assert tick2["estado"]=="ancora_verificada_sem_atualizacao"
++        record("v2_tick_real",tick2)
++        # A âncora que exige v2 confirma que não estamos apenas fazendo tick v1.
++        sign({**anchor,"min_atualizador":2})
++        assert tick()["estado"]=="ancora_verificada_sem_atualizacao"
++        sign(anchor)
++        idem=migrate(home,src,verify)
++        assert idem["estado"]=="ja_v2_verificado";unchanged()
++        record("idempotencia_e_protocolo_v2",{"idempotente":True,"ancora_min_v2_aceita":True})
++        # Com canal efêmero de release real 0.2.8 (só pacote verificado,
++        # sem camadas copiadas; a guarda da origem deve impedir a troca
++        # ANTES de restaurar runtime), o agente novo não abre brecha.
++        archive=channel/"fixture-028.zip"
++        with zipfile.ZipFile(archive,"x",compression=zipfile.ZIP_DEFLATED) as z:
++            for f in sorted(newapp.rglob("*")):
++                assert not f.is_symlink()
++                if f.is_file():z.write(f,f.relative_to(newapp.parent))
++        runtime=json.loads(next(pilot.glob("piloto2/*/runtime.json")).read_bytes())
++        target=json.loads((newapp/u.PACKAGE/"versao-motor.json").read_bytes())["versao"]
++        release={"formato":1,"tipo":"release","canal":"operacional","homologado":True,
++                 "somente_teste_local":True,"plataforma":"macos","arquiteturas":["arm64"],"min_atualizador":2,
++                 "estrategia_dados":"preservar_sem_migracao","versao":"0.2.8","origens":["0.2.7"],
++                 "primeira_instalacao":False,"motor_sha256":target,"arquivo":archive.name,
++                 "bytes":archive.stat().st_size,"sha256":sha(archive),"runtime":runtime}
++        sign(release)
++        res=tick()
++        assert res["estado"]=="migracao_inicial_manual_necessaria"
++        unchanged()
++        record("guardas_preservadas",{"release_v2_em_bancada":res["estado"],"app_dados_plist_chave_intactos":True})
++        sign(anchor);priv.unlink()
++        assert tick()["estado"]=="ancora_verificada_sem_atualizacao";unchanged()
++        # Segundo cenário na MESMA bancada descartável, reinicializado em v1.
++        # Reexecuta com morte abrupta entre rename atômico e recibo final.
++        backup=state/result["backup"]
++        replace_bytes(state/ENTRY,(backup/ENTRY).read_bytes(),V2)
++        assert tick()["estado"]=="ancora_verificada_sem_atualizacao"
++        priv2=lab/"nao_usada"; assert not priv2.exists()
++        code="""import os,sys,tempfile
++from pathlib import Path
++home,src,modules=map(Path,sys.argv[1:])
++sys.path.insert(0,str(modules))
++from migrar_agente_v1_v2_bancada import migrate,sha,MOTOR
++sys.path.insert(0,str(src))
++import atualizador_universal as u
++def verify(ch,k,fp,h):
++    with tempfile.TemporaryDirectory(dir=home.parent) as td:
++        m,_=u.signed_release(ch,k,fp,Path(td),'arm64')
++    assert m.get('tipo')=='ancora' and m.get('versao')=='0.2.7' and m.get('motor_sha256')==MOTOR
++    a=h/'Applications'/u.APP
++    u.verify_motor(a/u.PACKAGE,MOTOR)
++    u.verify_motor(h/'Library/Application Support/Biblio Preparador/revista/99-FERRAMENTAS',MOTOR)
++    assert sha(a/'Contents/MacOS/BiblioPreparador')==m['executavel_sha256']
++    return m
++def abrupt(step):
++    if step=='apos_troca':os._exit(75)
++migrate(home,src,verify,failpoint=abrupt)
++"""
++        coordinator=lab/"coordenador-home";coordinator.mkdir()
++        child_env={**env,"HOME":str(coordinator),"TMPDIR":str(lab.parent)}
++        fallen=subprocess.run([str(python),"-B","-c",code,str(home),str(src),str(Path(__file__).resolve().parent)],
++                              env=child_env,capture_output=True,text=True,timeout=60)
++        assert fallen.returncode==75,(fallen.returncode,fallen.stderr[-1000:])
++        assert sha(state/ENTRY)==V2 and tick()["estado"]=="ancora_verificada_sem_atualizacao"
++        assert migrate(home,src,verify)["estado"]=="ja_v2_verificado"
++        unchanged()
++        record("queda_abrupta",{"codigo_processo":75,"v2_coerente_sem_recibo_final":True,
++                               "tick_v2_ok":True,"reexecucao_idempotente":True})
++        record("fim",{"ticks_reais_cli":True,"agente_launchctl_real":False,
++             "motor_atualizado":False,"publicacao":False,"provas_aprovadas":True})
++if __name__=="__main__":main()
+--- /dev/null
++++ b/docs/ENSAIO-MIGRACAO-AGENTE-V1-V2.md
+@@ -0,0 +1,59 @@
++# Atualização do próprio agente Mac v1 → v2 — bancada de 02/01/2027
++
++**Não é ativador de produção.** Não muda o motor, não registra LaunchAgent
++real, não lê a chave privada operacional nem publica release. Preservar
++o motor 0.2.7, âncora e atualizador v1 ativos. O ensaio da estação
++independente de simulação é outro trabalho.
++
++## Motivo
++
++O agente v1 está registrado no Mac principal, com intervalo de 900s, mas
++não aceita manifesto min_atualizador=2. O v2 do piloto runtime tem duas
++dependências novas e a mesma base e preservação de memórias. Não usar
++`configurar` para sobrescrever o cadastro divergente: a recusa é uma
++proteção. Não criar agente a partir do Python temporário do bootstrap.
++Reutilizar o Python estável do cadastro v1, desde que compatível e
++verificado; a primeira instalação limpa é escopo separado.
++
++## Algoritmo ensaiado
++
++- Validar identidade/hashes do v1 e v2 e dos módulos, assinatura da
++  âncora 0.2.7 e fingerprint já fixado, agendamento e caminho.
++- Adquirir a mesma trava exclusiva não bloqueante do agente; recusar se
++  ocupado ou se houver transação de motor/saúde real pendente.
++- Preservar bytes do entrypoint, módulos comuns, chave pública e plist.
++  Instalar e conferir os módulos adicionais antes da troca.
++- Alterar apenas entrypoint por rename atômico, sem trocar o plist
++  ou reiniciar/fechar o Biblio. Após o rename, dependências v2 já
++  estão presentes. Falha após troca reverte entrypoint para v1; corte
++  abrupto após rename deixa v2 coerente, reexecução verifica identidade.
++- Ticks CLI reais com HOME de fixture validam âncora assinada efêmera,
++  mesmo intervalo/key/plist. Não executar `launchctl` no ensaio.
++- O agente v2 continua recusando troca sem guarda. A origem 0.2.7 exige
++  migração inicial supervisionada para release guardada **após homologação**
++  (a troca do agente não autoriza nova versão nem migração legada).
++
++## Reproduzir e resultados
++
++Em Mac ARM64, com projeto e cópias preservadas verificadas, executar
++`python3 -B testar_migracao_agente_v1_v2.py RAIZ_DO_PROJETO RECIBO_NOVO.json`.
++O teste exige os scripts exatos de v1 e do piloto v2 em seus caminhos
++já registrados, copia o app 0.2.7 preservado em HOME temporário e cria
++dados e assinatura descartáveis. Nunca remover a proteção de bancada
++do módulo `migrar_agente_v1_v2_bancada.py`.
++
++Código zero no ensaio final: tick v1, bloqueio ocupado, assinatura
++adulterada recusada, falha injetada e v1 restaurada, tick v2, cabeçalho
++min_atualizador=2 aceito, reexecução idempotente, recusa de atualização
++de 0.2.7 pela ausência de guarda, morte abrupta código 75 após rename
++e reexecução v2 correta. Cada verificação comparou app, ferramentas,
++dados de fixture, plist e chave pública antes/depois. Não houve
++ativação real em LaunchAgent, primeira abertura do motor ou cadastro.
++
++Antes de usar em produção: revisar adaptador real e autorização
++explícita, autenticar pacote de agente assinado/fingerprint independente,
++assegurar compatibilidade do Python estável, testar operação agendada
++na estação de ensaio, recuperação se módulos ausentes/erro de sistema,
++sinalização e recibo de saúde pós-troca, bem como migração supervisionada
++para bundle guardado homologado. Não promover 0.2.8 nem mudar o agente
++principal antes desses passos. 
