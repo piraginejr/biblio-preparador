@@ -1,0 +1,226 @@
+--- /dev/null
++++ b/scripts/testar_atualizacao_027.py
+@@ -0,0 +1,141 @@
++#!/usr/bin/env python3
++"""Prova de 0.2.6→0.2.7 nos bundles preservados, sem instalar/assinar em produção.
++Executa regressões públicas sem rede, comprova por que o agente v1 deve recusar
++a troca e preserva bytes de estado de teste. Não abre os apps nativos.
++"""
++import hashlib
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++import zipfile
++
++def main():
++    root, receipt = map(lambda x: Path(x).resolve(),sys.argv[1:])
++    sys.path.insert(0,str(root/"scripts"))
++    import atualizador_universal as u
++    backups=root/"backups"
++    r=backups/"rascunhos-desenvolvimento"
++    old=r/"v026-automacao-evidencias/dist"/u.APP
++    new=r/"v027-retomada-automatica/dist"/u.APP
++    public=r/"v027-publico-simulacao/99-FERRAMENTAS"
++    report={"escopo":"bancada, sem distribuição operacional; sem API, IA ou Drive real"}
++    def save(name,value):
++        report[name]=value
++        print(name,json.dumps(value,ensure_ascii=False),flush=True)
++        receipt.write_text(json.dumps(report,indent=2,ensure_ascii=False)+"\n")
++    def inspect(app):
++        m=json.loads((app/u.PACKAGE/"versao-motor.json").read_bytes())
++        u.verify_motor(app/u.PACKAGE,m["versao"])
++        return {"versao":u.app_version(app),"guarda":u.guarded(app),
++                "motor_sha256":m["versao"],"arquivos":len(m["arquivos"])}
++    a,b=inspect(old),inspect(new)
++    assert a["versao"]=="0.2.6" and b["versao"]=="0.2.7"
++    assert not a["guarda"] and not b["guarda"]
++    m_pub=json.loads((public/"versao-motor.json").read_bytes())
++    u.verify_motor(public,m_pub["versao"])
++    assert m_pub["versao"]=="5cc0709b4d099039e16e97e0e9dc4685d63765acfa43e4fdd22dc38653820753"
++    save("bundles",{"origem":a,"destino":b,"simulacao_sha256":m_pub["versao"],"simulacao_arquivos":len(m_pub["arquivos"])})
++    with tempfile.TemporaryDirectory(prefix="biblio-atualizacao-027-") as td:
++        lab=Path(td).resolve()
++        home=lab/"home"; home.mkdir()
++        tmp=lab/"tmp"; tmp.mkdir()
++        env={"HOME":str(home),"TMPDIR":str(tmp),"PATH":"/usr/bin:/bin:/usr/sbin:/sbin",
++             "PYTHONNOUSERSITE":"1","PYTHONDONTWRITEBYTECODE":"1","BIBLIO_CLAUDE":"0","BIBLIO_APPLE":"0"}
++        # Chave descartável e fluxo de assinatura real; pacote nunca sincronizado.
++        ch=lab/"canal"; ch.mkdir()
++        key=lab/"publica.pem"; private=lab/"privada.pem"
++        subprocess.run(["/usr/bin/openssl","genrsa","-out",str(private),"2048"],check=True,env=env,capture_output=True)
++        subprocess.run(["/usr/bin/openssl","rsa","-in",str(private),"-pubout","-out",str(key)],check=True,env=env,capture_output=True)
++        z=ch/"fixture.zip"
++        with zipfile.ZipFile(z,"x",compression=zipfile.ZIP_DEFLATED) as archive:
++            for p in sorted(new.rglob("*")):
++                assert not p.is_symlink()
++                if p.is_file():archive.write(p,p.relative_to(new.parent))
++        manifest={"formato":1,"canal":"operacional","homologado":True,"somente_teste_local":True,
++                  "plataforma":"macos","arquiteturas":["arm64"],"min_atualizador":1,
++                  "estrategia_dados":"preservar_sem_migracao","versao":"0.2.7","origens":["0.2.6"],
++                  "primeira_instalacao":False,"arquivo":z.name,"bytes":z.stat().st_size,
++                  "sha256":u.sha(z),"motor_sha256":b["motor_sha256"]}
++        (ch/"release.json").write_text(json.dumps(manifest))
++        subprocess.run(["/usr/bin/openssl","dgst","-sha256","-sign",str(private),"-out",str(ch/"release.sig"),str(ch/"release.json")],
++                       check=True,env=env,capture_output=True)
++        private.unlink()
++        app=home/"Applications"/u.APP; app.parent.mkdir()
++        support=home/"revista"
++        active=support/"99-FERRAMENTAS"; livros=support/"livros"
++        state=home/"atualizador"
++        shutil.copytree(old,app); shutil.copytree(old/u.PACKAGE,active)
++        for name, data in {"_controle/fila.json":b'{"pendentes":["TESTE"]}',
++                          "_controle/via-expressa/diario.json":b'{"id_remoto":123}',
++                          "_controle/revisoes-manuais.json":b'{"decisao":"humana"}',
++                          "_metadados/ficha.json":b'{"titulo":"Fixture"}'}.items():
++            p=livros/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(data)
++        before={str(p):u.tree_hash(p) for p in (app,active,livros)}
++        def unchanged():
++            assert all(u.tree_hash(Path(p))==v for p,v in before.items())
++        # Stub SOMENTE da saúde: objetivo é testar as guardas reais, não fingir
++        # saúde do runtime. A instalação 0.2.7 real já foi validada em outro recibo.
++        def closed():
++            raise AssertionError("Não deveria chegar à troca com bundle sem guarda")
++        def check(**kw):
++            return u.update(ch,key,u.sha(key),app,support,state,Path(sys.executable),
++                            arch="arm64",probe_fn=lambda *a:"fixture-saude-nao-testada",
++                            closed=closed,**kw)
++        res=check(require_guard=True)
++        assert res["estado"]=="migracao_inicial_manual_necessaria"; unchanged()
++        try:check(require_guard=False)
++        except ValueError as exc:
++            assert "sem trava de abertura compartilhada" in str(exc)
++        else:raise AssertionError("Candidato sem guarda não pode ser aceito")
++        unchanged()
++        save("protecoes_atualizador_v1",{"automatico":res["estado"],
++             "manual":"release sem trava compartilhada recusada","assinatura_pacote":"verificados",
++             "app_motor_estado_intactos":True,"saude":"stub explícito; não testada aqui"})
++        # Restaura só a camada do Python autenticada, não configura a máquina.
++        spec=json.loads(next((r/"2027-01-02-piloto-runtime-validacao").glob("piloto2/*/runtime.json")).read_bytes())
++        layer=spec["camadas"]["operacional"]; arc=backups/layer["arquivo"]
++        assert arc.stat().st_size==layer["bytes"] and u.sha(arc)==layer["sha256"]
++        runtime=lab/"runtime"; runtime.mkdir()
++        subprocess.run(["/usr/bin/tar","-xzf",str(arc),"-C",str(runtime),"operacional"],check=True,env=env)
++        py=runtime/"operacional/bin/python3.12"
++        # Fail-closed: bloqueia sockets inclusive localhost, e processos externos
++        # exceto o próprio Python (fixture de queda); vale nos sub-processos.
++        guard=lab/"guard"; guard.mkdir()
++        (guard/"sitecustomize.py").write_text("""import os,sys
++def safety(event,args):
++    if event in ('socket.connect','socket.connect_ex','socket.getaddrinfo','socket.sendto','socket.sendmsg'):
++        raise RuntimeError('rede bloqueada na regressao')
++    if event == 'subprocess.Popen' and os.path.realpath(os.fsdecode(args[0])) != os.path.realpath(sys.executable):
++        raise FileNotFoundError('subprocesso externo indisponivel na regressao: '+os.path.basename(os.fsdecode(args[0])))
++sys.addaudithook(safety)
++""")
++        env.update(PYTHONPATH=str(guard),PYTHONTZPATH=str(runtime/"operacional/share/zoneinfo"),
++                   TESSDATA_PREFIX=str(runtime/"operacional/share/tessdata"))
++        code="""import json,sys,unittest
++suite=unittest.defaultTestLoader.loadTestsFromNames(['test_v027_retomada','test_v026_automacao','test_via_expressa'])
++r=unittest.TextTestRunner(stream=sys.stderr,verbosity=0).run(suite)
++print(json.dumps({'total':r.testsRun,'falhas':len(r.failures),'erros':len(r.errors),'ignorados':len(r.skipped),'aprovado':r.wasSuccessful()}))
++sys.exit(0 if r.wasSuccessful() else 1)
++"""
++        # Código/conteúdo exclusivamente da cópia pública, HOME vazio.
++        proc=subprocess.run([str(py),"-B","-c",code],cwd=public,env=env,capture_output=True,text=True,timeout=240)
++        # Não publicar saídas brutas de mocks de cadastros ou endpoints.
++        line=proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
++        try:results=json.loads(line)
++        except ValueError:results={"erro":"sem resumo de unittest"}
++        results["codigo"]=proc.returncode
++        if proc.returncode:
++            # Identificação dos testes que falharam, sem detalhes de endpoint.
++            results["testes_com_falha"]=[s for s in proc.stderr.splitlines() if s.startswith(("FAIL:","ERROR:"))][:20]
++            results["classes_erro"] = sorted(set(s for s in proc.stderr.splitlines() if s.startswith(("RuntimeError:", "ModuleNotFoundError:", "ImportError:", "FileNotFoundError:", "AttributeError:", "ValueError:", "TypeError:", "AssertionError:"))))[:12]
++        before_pub=json.loads((public/"versao-motor.json").read_bytes())
++        u.verify_motor(public,before_pub["versao"])
++        save("regressoes_simulacao_027",results)
++        assert proc.returncode==0,"Revisar regressões"
++    save("conclusao",{"homologacao_operacional":False,"motivo":"0.2.7 sem guarda; estação 0.2.6 independente não acessível",
++        "perfil":"regressões públicas 0.2.7 verificadas; candidato de simulação, não release assinada"})
++if __name__=="__main__":main()
+--- /dev/null
++++ b/docs/PLANO-ATUALIZACAO-SIMULACAO-027.md
+@@ -0,0 +1,79 @@
++# Prioridade: atualizar estação de simulação 0.2.6 para 0.2.7 (Mac)
++
++Decisão de 02/01/2027: separar o ensaio de atualização de uma instalação
++existente do instalador universal para máquina limpa. Manter a etapa de
++runtime v2 e o 0.2.8 congelados para homologação posterior.
++
++## Provas realizadas no principal
++
++- Instalado 0.2.7, saúde HTTP real, 95 arquivos verificados, 43 diários
++  preservados na instalação anterior. Atualizador v1 LaunchAgent
++  registrado, intervalo 900 segundos, saída zero, canal apenas âncora.
++- Bundles preservados reais 0.2.6 e 0.2.7 íntegros, **ambos sem guarda**.
++  Em bancada: assinatura de teste verificada e o modo automático rejeitou
++  a origem sem guarda; o modo de migração recusou o destino sem guarda.
++  O app, motor e estado de fixture permaneceram intactos. Sondagem de
++  saúde substituída nessa prova SÓ para isolar as guardas; não confundir
++  com a saúde real 0.2.7 documentada anteriormente.
++- 55 regressões (Via Expressa, automação 0.2.6 e retomada 0.2.7) passaram
++  na cópia sanitizada 0.2.7, Python da camada operacional recuperada,
++  HOME isolado, sockets e subprocessos externos bloqueados. Duas
++  primeiras execuções tiveram 24 erros devido à exceção da própria
++  barreira de subprocessos. A correção da bancada simulou ausência
++  dos executáveis (FileNotFoundError, sem permitir sua execução)
++  e a execução final passou 55/55. Não houve acesso à API, credencial,
++  Drive real ou IA.
++- Identidade do perfil sanitizado 0.2.7:
++  `5cc0709b4d099039e16e97e0e9dc4685d63765acfa43e4fdd22dc38653820753`,
++  95 fontes verificadas; identidade 0.2.6 pública:
++  `41ec3cc84318951b47a7e95d379375ae0150c40876c2af9afd455741d1bcb24e`.
++  Este perfil não é o bundle operacional privado. Não promover canais
++  de distribuição até prova na estação de destino.
++
++## Executar na outra estação (não neste Mac)
++
++Acessar a estação 0.2.6 independente já preparada, localizar sua pasta
++`~/Library/Application Support/Biblio Preparador/simulacao-026` e
++`Biblio Preparo e Simulação.command` e inventariar o launcher, ferramentas,
++dados, Python/runtime e processo efetivo. Reconciliar a continuidade
++e validar os 94 hashes antes de escrever qualquer arquivo. Não abrir,
++migrar ou alterar apps 0.1.0/0.2.0, agente de produção, acervo ou credenciais.
++
++1. Usar o pacote de fontes 0.2.7 do ensaio, verificando SHA-256 do ZIP
++   e manifesto interno; não usar a âncora operacional. Guardar uma cópia
++   privada verificável de todas as filas, revisões, fichas, diários,
++   memórias e launcher da estação de simulação. Preservar runtime e
++   configuração sem transportar chaves; nenhum novo instalador necessário.
++2. Primeiro em cópia isolada do ambiente existente, reaproveitar o
++   esquema de transação/manifesto/memórias do atualizador v1/v2, com
++   adaptador exclusivo de simulação (a instalação é um .command e
++   pasta própria, não o .app operacional). Não marcar bundle legado
++   como guardado nem desabilitar validações do atualizador.
++3. Se for preciso instalar uma proteção inicial, implementá-la no
++   launcher exclusivo de simulação: trava compartilhada durante todo
++   o servidor e trava exclusiva durante a troca. Confirmar fechamento
++   normal do processo/servidor e aguardar tarefas em andamento.
++   Testar corrida de abrir launcher enquanto troca; recusar se o guard
++   não estiver comprovadamente ativo. Não mudar a versão do motor
++   para ocultar mudança do launcher; registrar identidade da adaptação.
++4. Canal e agente **de ensaio** separados, identidade RSA independente
++   e fingerprint fixo, sem copiar chave privada de produção. Manifesto
++   admite só origem 0.2.6 de simulação verificada e destino 0.2.7 de
++   simulação. Verificação periódica com teste de fila ocupada, recusa
++   de assinatura alterada, recusa de versão errada, atualização após
++   fechamento normal, integridade de todos os dados e saúde real
++   na primeira abertura. Testar reversão após falha induzida no código,
++   não retroceder o acervo. Testar nova execução idempotente.
++5. Após aprovação em cópia privada, habilitar uma única vez o agente
++   específico da estação de simulação. Processar fixture de livro e
++   documento por Via Expressa, com cadastro/API/limpeza desativados,
++   sem uso de credenciais; rclone apenas backend local, OCR segundo
++   ordem Vision → RapidOCR → Tesseract. Registrar recibos antes/depois.
++6. Só então avaliar homologação pública de simulação 0.2.7 e próxima
++   release operacional guardada; não publicar 0.2.8 ou distribuições
++   Intel/Windows com base nesse teste. Manter 0.2.7 principal e agente
++   ancorado. O instalador limpo continua uma tarefa distinta.
++
++Atenção: a estação não é acessível nesta sessão do Mac principal; não
++presumir seu launcher, porta ou estado. Pacote de ensaio não instala
++automaticamente; a etapa no segundo Mac é necessária. 
