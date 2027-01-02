@@ -237,7 +237,7 @@ def main():
     for n in COMPONENTES: step(n,lambda n=n:acquire_native(n,work,runtime,refs))
     if (runtime/"tesseract").is_dir(): step("idiomas",lambda:languages(runtime,work))
     def py_components():
-        p=runtime/"python/python.exe"; result=collect(p,work/"wheelhouse")
+        p=runtime/"python/python.exe"; result=collect(p,work/"wheelhouse",opencv_headless=True)
         return [{**r,"fornecedor":"PyPI/GitHub spacy-models (descoberta, revisão pendente)"} for r in result["wheels"]]
     if (runtime/"python/python.exe").is_file():
         step("wheels",py_components)

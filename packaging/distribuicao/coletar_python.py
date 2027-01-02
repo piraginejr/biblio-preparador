@@ -47,15 +47,27 @@ def wheel_inventory(folder):
         raise ValueError("wheelhouse vazio/duplicado")
     return rows
 
-def collect(python, dest, *, extensions=False):
+def collect(python, dest, *, extensions=False, opencv_headless=False):
     """Recebe Python nativo de laboratório que já está em pasta isolada."""
+    if extensions and opencv_headless:
+        raise ValueError("variante OpenCV destina-se ao runtime completo")
     dest=Path(dest); dest.mkdir(parents=True,exist_ok=False)
     wheels=dest/"wheels"; wheels.mkdir()
     requirements=EXTENSOES if extensions else BASE
+    if opencv_headless:
+        # RapidOCR 3.10 já exige headless. A interface do Biblio não usa
+        # HighGUI; duas wheels seriam proprietárias dos mesmos arquivos cv2.
+        requirements=[r.replace("opencv-python==", "opencv-python-headless==", 1)
+                      if r.startswith("opencv-python==") else r for r in requirements]
     env={**os.environ,"PIP_DISABLE_PIP_VERSION_CHECK":"1","PYTHONDONTWRITEBYTECODE":"1"}
     # Descoberta em ambiente CI: resolução só de wheels (sem compilar fontes).
     run(python,"-m","pip","download","--only-binary=:all:","--dest",wheels,*requirements,env=env)
     rows=wheel_inventory(wheels)
+    if opencv_headless:
+        variants = {r["nome"].casefold().replace("_","-") for r in rows} & {
+            "opencv-python", "opencv-python-headless", "opencv-contrib-python", "opencv-contrib-python-headless"}
+        if variants != {"opencv-python-headless"}:
+            raise ValueError("runtime Windows requer exatamente uma wheel OpenCV: headless")
     lock=dest/"requirements-lock.txt"
     lock.write_text("".join(f'{r["nome"]}=={r["versao"]} --hash=sha256:{r["artefato_sha256"]}\n' for r in rows),encoding="utf8")
     proof={"estado":"descoberta_nao_homologada","wheels":rows,"resolucao":requirements,
