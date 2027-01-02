@@ -48,7 +48,7 @@ def main():
         root=Path(t)
         shutil.copytree(a.runtime,root/"runtime")
         installer=root/"installer"; installer.mkdir()
-        for n in ("Biblio.ps1","operacao.py","transacao.py"):
+        for n in ("Biblio.ps1","operacao.py","transacao.py","piloto_local.py"):
             shutil.copyfile(here/n,installer/n)
         shutil.copyfile(here.parent/"distribuicao/contrato_runtime.py",installer/"contrato_runtime.py")
         motor=root/"motor/99-FERRAMENTAS"; motor.mkdir(parents=True)
