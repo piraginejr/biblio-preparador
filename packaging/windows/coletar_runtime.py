@@ -33,6 +33,10 @@ COMPONENTES={
     "calibre": (("Extras","calibre"),"ebook-convert.exe",""),
 }
 ALTERNATIVOS={"ghostscript": [("Extras","ghostscript")]}
+MODELO_LATINO = "latin_PP-OCRv5_rec_mobile.onnx"
+MODELO_LATINO_URL = ("https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/"
+                    "v3.10.0/onnx/PP-OCRv5/rec/" + MODELO_LATINO)
+MODELO_LATINO_SHA256 = "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a"
 def get(url):
     if not url.startswith("https://"): raise ValueError("URL não HTTPS")
     with urllib.request.urlopen(urllib.request.Request(url,headers=HEADERS),timeout=60) as f:
@@ -181,6 +185,39 @@ def languages(runtime,work):
                      "artefato_sha256":hashlib.sha256(data).hexdigest(),"licenca":"Apache-2.0",
                      "git_blob":blob,"url":url})
     return rows
+
+def rapidocr_models(runtime, work):
+    """Instala no runtime auditado o modelo adicional escolhido pelo motor."""
+    package = runtime / "python/Lib/site-packages/rapidocr"
+    models = package / "models"
+    registry = package / "default_models.yaml"
+    if (not models.is_dir() or models.is_symlink() or not registry.is_file()
+            or registry.is_symlink()):
+        raise ValueError("wheel RapidOCR instalada sem catálogo de modelos")
+    config = registry.read_text(encoding="utf-8")
+    if MODELO_LATINO_URL not in config or MODELO_LATINO_SHA256 not in config:
+        raise ValueError("catálogo RapidOCR não corresponde ao modelo latino fixado")
+    dest = models / MODELO_LATINO
+    if dest.is_symlink() or (dest.exists() and (not dest.is_file() or sha(dest) != MODELO_LATINO_SHA256)):
+        raise ValueError("modelo latino existente divergente; não substituir")
+    if not dest.exists():
+        area = work / "rapidocr-modelo"
+        area.mkdir()
+        model = area / MODELO_LATINO
+        download(MODELO_LATINO_URL, model, MODELO_LATINO_SHA256)
+        with model.open("rb") as source, dest.open("xb") as target:
+            shutil.copyfileobj(source, target)
+    if sha(dest) != MODELO_LATINO_SHA256:
+        raise ValueError("instalação do modelo não confere")
+    report = {"nome": "rapidocr-onnx-latino", "versao": "v3.10.0/PP-OCRv5 mobile",
+              "fornecedor": "RapidAI/RapidOCR", "artefato_sha256": MODELO_LATINO_SHA256,
+              "bytes": dest.stat().st_size, "url": MODELO_LATINO_URL,
+              "licenca": "revisar licença do modelo e avisos antes da distribuição",
+              "origem_manifesto": "https://github.com/RapidAI/RapidOCR/blob/v3.10.0/python/rapidocr/default_models.yaml"}
+    area = work / "rapidocr-modelo"
+    area.mkdir(exist_ok=True)
+    (area / "manifest.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    return report
 def main():
     ap=argparse.ArgumentParser();ap.add_argument("--saida",required=True,type=Path);a=ap.parse_args()
     if os.name!="nt" or platform.machine().lower() not in ("amd64","x86_64") or os.environ.get("BIBLIO_CI_LAB")!="1":
@@ -204,6 +241,8 @@ def main():
         return [{**r,"fornecedor":"PyPI/GitHub spacy-models (descoberta, revisão pendente)"} for r in result["wheels"]]
     if (runtime/"python/python.exe").is_file():
         step("wheels",py_components)
+        if "wheels" not in failures:
+            step("rapidocr_modelo_latino",lambda:rapidocr_models(runtime,work))
         def browser_component():
             p=browser(runtime/"python/python.exe",work/"browser")
             dest=runtime/"browser/chromium";dest.parent.mkdir()

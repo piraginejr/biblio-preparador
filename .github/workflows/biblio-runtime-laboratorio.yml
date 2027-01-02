@@ -4,6 +4,7 @@ on:
     branches: [codex/app-mac-biblio]
     paths:
       - '.github/workflows/biblio-runtime-laboratorio.yml'
+      - 'packaging/windows/coletar_runtime.py'
 permissions:
   contents: read
 jobs:
@@ -25,7 +26,7 @@ jobs:
         run: |
           python -m pip install cryptography
           Push-Location packaging/windows
-          try { python -B -m unittest -v test_transacao test_gate_nativo test_piloto_local }
+          try { python -B -m unittest -v test_transacao test_gate_nativo test_piloto_local test_coletar_runtime }
           finally { Pop-Location }
       - name: Provar inventário de wheels
         shell: pwsh

@@ -120,12 +120,13 @@ def diagnostico_windows(root):
         env=ambiente_windows(root,home)
         result=sondar(tools["python"],tools,env,timeout=45)
         if result["completo"]:
-            result["fluxos_locais"]=provar_fluxos_windows(tools,env,home)
+            result["erros_fluxos_locais"]={}
+            result["fluxos_locais"]=provar_fluxos_windows(tools,env,home,erros=result["erros_fluxos_locais"])
             result["completo"]=all(result["fluxos_locais"].values())
         else: result["fluxos_locais"]="pendente: capacidades básicas incompletas"
         return result
 
-def provar_fluxos_windows(tools,env,work):
+def provar_fluxos_windows(tools,env,work,*,erros=None):
     """Provas sintéticas, sem credenciais ou remoto. Rodar no caminho final."""
     work=Path(work)
     def run(*args,timeout=120):
@@ -135,7 +136,10 @@ def provar_fluxos_windows(tools,env,work):
     ok={}
     def probe(name,fn):
         try: fn();ok[name]=True
-        except (OSError,ValueError,RuntimeError,StopIteration,AssertionError,subprocess.TimeoutExpired):ok[name]=False
+        except (OSError,ValueError,RuntimeError,StopIteration,AssertionError,subprocess.TimeoutExpired) as exc:
+            ok[name]=False
+            if erros is not None:
+                erros[name]=f"{type(exc).__name__}: {exc}"[-1100:]
     (work/"origem.txt").write_text("Biblio Runtime Verification\n",encoding="utf8")
     def rclone():
         run(tools["rclone"],"--config",work/"rclone.conf","copyto",work/"origem.txt",work/"copia.txt")
@@ -159,9 +163,10 @@ def provar_fluxos_windows(tools,env,work):
         code=("import socket,sys; "
               "def_guard=lambda *a,**k: (_ for _ in ()).throw(OSError('rede bloqueada na prova')); "
               "socket.create_connection=def_guard; socket.socket.connect=def_guard; "
+              "socket.socket.connect_ex=def_guard; socket.getaddrinfo=def_guard; "
               "from rapidocr import LangRec,ModelType,OCRVersion,RapidOCR; "
               "m=RapidOCR(params={'Rec.lang_type':LangRec.LATIN,'Rec.ocr_version':OCRVersion.PPOCRV5,'Rec.model_type':ModelType.MOBILE}); "
-              "r=m(sys.argv[1]); assert any('biblio' in x.casefold() for x in r.txts)")
+              "r=m(sys.argv[1]); assert any('biblio' in x.casefold() for x in (r.txts or ())), 'OCR não reconheceu a palavra da fixture'")
         run(tools["python"],"-B","-c",code,img,timeout=180)
     def ebook():
         run(tools["ebook-convert"],work/"origem.txt",work/"origem.epub")
