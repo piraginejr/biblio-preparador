@@ -1,0 +1,342 @@
+--- /dev/null
++++ b/scripts/testar_instalador_isolado.py
+@@ -0,0 +1,167 @@
++#!/usr/bin/env python3
++"""Ensaio local ARM64: pacote real, identidade descartável, dados fictícios.
++Não instala em HOME real, não abre aplicativo nativo, não publica release.
++Uso: python3 -B testar_instalador_isolado.py PILOTO BACKUPS APP_027 RECIBO
++"""
++import hashlib
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++from unittest.mock import patch
++import zipfile
++
++import atualizador_universal as u
++
++def require(cond, msg):
++    if not cond:
++        raise RuntimeError(msg)
++
++def main():
++    pilot, backups, oldapp, receipt = map(lambda s: Path(s).resolve(), sys.argv[1:])
++    require(not receipt.exists(), "Recibo já existente")
++    spec = json.loads(next(pilot.glob("piloto2/*/runtime.json")).read_bytes())
++    candidate = pilot/"build-verificado"/u.APP
++    digest = json.loads((candidate/u.PACKAGE/"versao-motor.json").read_bytes())["versao"]
++    u.verify_motor(candidate/u.PACKAGE, digest)
++    require(u.app_version(candidate) == "0.2.8", "Candidato inesperado")
++    require(u.app_version(oldapp) == "0.2.7", "Bundle de referência inesperado")
++    report = {"escopo":"Mac ARM64 existente; HOME e dados sintéticos; sem homologação ou instalação real",
++              "motor_sha256":digest, "etapas":{}}
++    def record(name, result):
++        report["etapas"][name] = result
++        print(name, json.dumps(result, ensure_ascii=False), flush=True)
++        tmp = receipt.with_suffix(".tmp")
++        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2)+"\n")
++        tmp.replace(receipt)
++    with tempfile.TemporaryDirectory(prefix="biblio-installer-lab-") as td:
++        lab=Path(td).resolve()
++        home=lab/"home"; home.mkdir()
++        tmp=lab/"tmp"; tmp.mkdir()
++        env={"HOME":str(home),"TMPDIR":str(tmp)+"/","PATH":"/usr/bin:/bin:/usr/sbin:/sbin",
++             "PYTHONDONTWRITEBYTECODE":"1","PYTHONNOUSERSITE":"1","BIBLIO_CLAUDE":"0","BIBLIO_APPLE":"0"}
++        channel=lab/"canal-efemero"; channel.mkdir()
++        key=lab/"publica.pem"; private=lab/"privada.pem"
++        subprocess.run(["/usr/bin/openssl","genrsa","-out",str(private),"2048"],check=True,env=env,capture_output=True)
++        subprocess.run(["/usr/bin/openssl","rsa","-in",str(private),"-pubout","-out",str(key)],check=True,env=env,capture_output=True)
++        for layer in spec["camadas"].values():
++            source=backups/layer["arquivo"]
++            require(source.stat().st_size==layer["bytes"] and u.sha(source)==layer["sha256"],"Camada divergente")
++            shutil.copyfile(source,channel/source.name)
++        archive=channel/"fixture.zip"
++        with zipfile.ZipFile(archive,"w",compression=zipfile.ZIP_DEFLATED) as z:
++            for p in sorted(candidate.rglob("*")):
++                require(not p.is_symlink(),"Bundle contém link não aceito")
++                if p.is_file():
++                    z.write(p,p.relative_to(candidate.parent))
++        m={"formato":1,"canal":"operacional","homologado":True,"teste_local":True,
++           "plataforma":"macos","arquiteturas":["arm64"],"min_atualizador":2,
++           "estrategia_dados":"preservar_sem_migracao","versao":"0.2.8","origens":["0.2.7"],
++           "primeira_instalacao":True,"arquivo":archive.name,"bytes":archive.stat().st_size,
++           "sha256":u.sha(archive),"motor_sha256":digest,"runtime":spec}
++        (channel/"release.json").write_text(json.dumps(m))
++        subprocess.run(["/usr/bin/openssl","dgst","-sha256","-sign",str(private),
++                        "-out",str(channel/"release.sig"),str(channel/"release.json")],check=True,env=env,capture_output=True)
++        # A chave jamais sai do diretório efêmero.
++        private.unlink()
++        record("canal_local",{"camadas_conferidas":len(spec["camadas"]),"assinatura":"descartável; não publicada","origem_fixture":"0.2.7"})
++        b = subprocess.run(["/bin/bash",str(pilot/"scripts/INSTALAR_RUNTIME_BIBLIO.command"),
++                            "conferir",str(channel),str(key),u.sha(key)],env=env,capture_output=True,text=True,timeout=600)
++        record("bootstrap_sem_python_no_PATH",{"codigo":b.returncode,"saida":b.stdout[-3000:],"erro":b.stderr[-2000:]})
++        require(b.returncode==0,"Bootstrap não passou")
++        require(not (home/"Applications"/u.APP).exists(),"Conferir instalou um app")
++        # A injeção da trava vale apenas para estes caminhos descartáveis.
++        # Nunca abre aplicativo nem aponta para o processo ou acervo principal.
++        common=lab/"transacoes"; common.mkdir()
++        def paths(kind):
++            return (lab/kind/"Applications"/u.APP,common/(kind+"-revista"),lab/kind/"state")
++        def run(app,support,state,**kwargs):
++            def closed():
++                for p in (app,support,state):
++                    require(p.resolve().is_relative_to(lab) and not p.is_symlink(),"Fora da bancada")
++            with patch.dict(os.environ,env,clear=True):
++                return u.update(channel,key,u.sha(key),app,support,state,Path(sys.executable),
++                               arch="arm64",closed=closed,require_guard=False,**kwargs)
++        app,support,state=paths("nova")
++        r=run(app,support,state)
++        require(r["estado"]=="instalado_saude_real_pendente" and u.app_version(app)=="0.2.8","Primeira instalação isolada falhou")
++        record("primeira_instalacao_isolada",{"estado":r["estado"],"runtime_id":r["runtime_id"],"provas":r["provas_runtime"]})
++        runtime=common/"runtime-gerenciado"/u.runtime.validar(spec)
++        require(runtime.is_dir(),"Runtime ausente")
++        # Exercita o rclone de verdade com backend local e um único lote fictício.
++        via_home=lab/"via-home"; via_home.mkdir()
++        via_env=u.runtime.ambiente_execucao(runtime,via_home)
++        via_env["RCLONE_CONFIG"]=str(via_home/"rclone.conf")
++        local=via_home/"drive"; local.mkdir()
++        (via_home/"rclone.conf").write_text("[fixture]\ntype = alias\nremote = "+str(local)+"\n")
++        code=r"""
++import hashlib,json,os,shutil
++from pathlib import Path
++from unittest.mock import patch
++from PIL import Image,ImageDraw
++import via_expressa as v
++from test_via_expressa import ViaExpressaTest
++t=ViaExpressaTest(); t.setUp()
++try:
++    im=Image.new("RGB",(1240,1754),"white")
++    ImageDraw.Draw(im).text((100,100),"LIVRO FICTICIO PARA TESTE",fill="black")
++    im.save(t.pdf,"PDF",resolution=150)
++    t.ficha["hash_pdf_preparado"]=hashlib.sha256(t.pdf.read_bytes()).hexdigest()
++    t.gravar_ficha()
++    t.item["pdf"]=t.ref(t.pdf); t.item["ficha"]=t.ref(t.json)
++    (t.lote/v.MANIFESTO).write_text(json.dumps(t.dados))
++    dest=Path(os.environ["HOME"])/"drive"/t.lote.name
++    shutil.copytree(t.lote,dest)
++    before={str(p.relative_to(dest)):hashlib.sha256(p.read_bytes()).hexdigest() for p in dest.rglob("*") if p.is_file()}
++    with patch("requests.sessions.Session.request",side_effect=AssertionError("rede proibida")):
++        res=v.simular(None,Path(os.environ["HOME"])/"livros",origem_rclone="fixture:Lote_01")
++    assert res["totais"]["cadastros"]==0 and res["totais"]["itens"]==1
++    assert before=={str(p.relative_to(dest)):hashlib.sha256(p.read_bytes()).hexdigest() for p in dest.rglob("*") if p.is_file()}
++    print(json.dumps({"totais":res["totais"],"estado":res["itens"][0]["estado"],"motivos":res["itens"][0].get("motivos"),"arquivos_preservados":len(before)}))
++finally:
++    t.doCleanups()
++"""
++        v = subprocess.run([str(runtime/u.runtime.EXECUTAVEIS["python"]),"-B","-c",code],
++                           cwd=app/u.PACKAGE,env=via_env,capture_output=True,text=True,timeout=180)
++        record("via_expressa_fixture_rclone",{"codigo":v.returncode,"saida":v.stdout[-2000:],"erro":v.stderr[-2000:]})
++        # Mesmo bundle 0.2.7 e estado fictício: não é ensaio da origem 0.2.0.
++        app,support,state=paths("legado")
++        app.parent.mkdir(parents=True)
++        shutil.copytree(oldapp,app,symlinks=True)
++        active=support/"99-FERRAMENTAS"
++        shutil.copytree(app/u.PACKAGE,active)
++        livros=support/"livros"
++        for name,data in {"_controle/via-expressa/diario.json":b'{"id_remoto":123,"estado":"cadastrado"}',
++                          "_controle/via-expressa/revisao.json":b'{"decisao":"humana"}',
++                          "_controle/fila.json":b'{"pendentes":["TESTE"]}',
++                          "metadados/ficha.json":b'{"titulo":"Ficticio","isbn":"teste"}',
++                          "material.pdf":b'%PDF-fixture',
++                          "_controle/processamento.lock":b''}.items():
++            p=livros/name; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(data)
++        before=u.tree_hash(livros); before_app=u.tree_hash(app); before_tools=u.tree_hash(active)
++        verify=u.verify_motor
++        def fail_after_swap(path,hash_):
++            verify(path,hash_)
++            if path==active and u.app_version(app)=="0.2.8":
++                raise RuntimeError("FALHA_INDUZIDA_APOS_TROCA")
++        try:
++            with patch.object(u,"verify_motor",side_effect=fail_after_swap):
++                run(app,support,state)
++        except RuntimeError as e:
++            require(str(e)=="FALHA_INDUZIDA_APOS_TROCA",str(e))
++        else:
++            raise RuntimeError("Falha não injetada")
++        require(u.tree_hash(livros)==before and u.tree_hash(app)==before_app and u.tree_hash(active)==before_tools
++                and not (state/"transacao.json").exists(),"Reversão divergente")
++        record("reversao_fixture_027",{"app_intacto":True,"motor_intacto":True,"estado_intacto":True,"entradas":len(before)})
++        r=run(app,support,state)
++        require(u.tree_hash(livros)==before and u.app_version(app)=="0.2.8","Migração divergiu")
++        record("migracao_fixture_027",{"estado":r["estado"],"origem":"0.2.7","entradas":len(before),"dados_intactos":True})
++        require(v.returncode==0,"Via Expressa de fixture não passou")
++    record("fim",{"ensaios_locais":"concluídos","homologacao":False})
++
++if __name__=="__main__":
++    main()
+--- /dev/null
++++ b/scripts/testar_via_expressa_runtime_local.py
+@@ -0,0 +1,85 @@
++#!/usr/bin/env python3
++"""Via Expressa com rclone real, backend local, PDFs pesquisáveis e sem chamadas à API.
++Invocar com Python dedicado e ambiente definido por runtime.ambiente_execucao,
++HOME descartável, BIBLIO_RCLONE e BIBLIO_SOFFICE; cwd = ferramentas do piloto.
++"""
++import hashlib
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import tempfile
++from unittest.mock import patch
++from PIL import Image
++import via_expressa as v
++from test_via_expressa import ViaExpressaTest
++
++def main():
++    with tempfile.TemporaryDirectory(prefix="biblio-via-fixture-") as td:
++        root=Path(td)
++        local=root/"drive"
++        local.mkdir()
++        cfg=root/"rclone.conf"
++        cfg.write_text("[fixture]\ntype = alias\nremote = "+str(local)+"\n")
++        os.environ["RCLONE_CONFIG"]=str(cfg)
++        t=ViaExpressaTest()
++        t.setUp()
++        try:
++            items=[]
++            for i,(name,status,tipo,destino) in enumerate((
++                ("Estudo de biblioteca", "apto","livro",None),
++                ("Manual de biblioteca", "outro_tipo","folheto_ou_livreto_igreja","folhetos_e_livretos"),
++                ("Ficha em revisao","revisar","livro",None)),1):
++                pdf=t.lote/f"item-{i}.pdf"
++                cover=t.lote/f"_capas/item-{i}.jpg"
++                ficha=t.lote/f"_metadados/item-{i}.json"
++                rtf=root/f"item-{i}.rtf"
++                paragraphs=[name,"Autor Exemplo", "Porto Alegre, Editora Exemplo, 2026",
++                    "Este documento foi preparado para testar o funcionamento da biblioteca.",
++                    "O texto apresenta palavras da lingua portuguesa para verificar a qualidade da leitura.",
++                    "A biblioteca conserva os dados dos materiais e permite consultar as obras do acervo.",
++                    "O trabalho de pesquisa depende da qualidade das fontes e da revisao dos documentos."]
++                rtf.write_text(r"{\rtf1\ansi\fs24 "+r"\par ".join(paragraphs)+"}")
++                subprocess.run([os.environ["BIBLIO_SOFFICE"],f"-env:UserInstallation={(root/'lo').as_uri()}",
++                    "--headless","--convert-to","pdf","--outdir",str(t.lote),str(rtf)],
++                    check=True,capture_output=True,timeout=90)
++                Image.new("RGB",(32,48),(i*60,100,130)).save(cover)
++                f={**t.ficha,"tombo_id":f"NOVO-TESTE-{i}","titulo":name,
++                   "nPaginas":"1","nmAutor0":"Autor Exemplo","pdf_preparado":pdf.name,
++                   "capa":str(cover.relative_to(t.lote)),"hash_pdf_preparado":hashlib.sha256(pdf.read_bytes()).hexdigest()}
++                entry={**t.item,"tombo_id":f"NOVO-TESTE-{i}","titulo":name,"estado":status,
++                       "arquivo":pdf.name,"pdf":t.ref(pdf),"capa":t.ref(cover),
++                       "evidencias":{**t.item["evidencias"],"tipo_obra":tipo}}
++                if destino:
++                    entry["fila_destino"]=destino
++                    f.update(tipo_documento=tipo,situacao="outro_tipo",
++                             pendencias=f"Fora da fila de livros ({tipo}); encaminhar para {destino}.")
++                if status=="revisar":
++                    entry["motivos"]=["pendencia_fixture"]
++                ficha.write_text(json.dumps(f))
++                entry["ficha"]=t.ref(ficha); items.append(entry)
++            # Fixture original da classe contém um trio extra; retire só esse
++            # material temporário para que o inventário seja exato.
++            for p in (t.pdf,t.capa,t.json):
++                p.unlink()
++            t.dados["itens"]=items
++            (t.lote/v.MANIFESTO).write_text(json.dumps(t.dados))
++            dest=local/t.lote.name
++            shutil.copytree(t.lote,dest)
++            def inventory():
++                return {str(p.relative_to(dest)):hashlib.sha256(p.read_bytes()).hexdigest()
++                        for p in dest.rglob("*") if p.is_file()}
++            before=inventory()
++            with patch("requests.sessions.Session.request",side_effect=AssertionError("rede proibida")):
++                res=v.simular(None,root/"livros",origem_rclone="fixture:Lote_01")
++            assert res["totais"]["cadastros"]==0 and res["totais"]["itens"]==3
++            assert inventory()==before and res["revisao_confirmada"] and not res["arquivos_sem_referencia"]
++            report={"totais":res["totais"],"itens":[{k:x.get(k) for k in ("estado","tipo_api","motivos","amostra_pdf")} for x in res["itens"]],
++                    "arquivos_preservados":len(before),"revisao_confirmada":True}
++            print(json.dumps(report,ensure_ascii=False),flush=True)
++            assert res["totais"]["aptos"]==1 and res["totais"].get("apto_material")==1 and res["totais"]["revisar"]==1, "rotas divergentes"
++        finally:
++            t.doCleanups()
++if __name__=="__main__":
++    main()
+--- /dev/null
++++ b/docs/ENSAIO-INSTALADOR-ISOLADO.md
+@@ -0,0 +1,81 @@
++# Ensaio de integração do instalador v2 — arm64, 02/01/2027
++
++**Não é homologação.** Não alterar canais operacionais nem distribuir o candidato.
++A bancada usa identidade RSA efêmera, pacote do piloto e as quatro camadas
++verificadas por SHA-256. Nenhuma autenticação do operador, API Biblio, remoto real,
++limpeza do Drive ou launcher nativo é usada. O estado da instalação em produção
++não participa do ensaio.
++
++## Reproduzir
++
++1. Verificar o ZIP privado `backup-motor-2027-01-01-piloto-runtime-arm64.zip`
++   (SHA-256 `74d92c44cbddc1ec83949569f39280562a89bafc02c37fe759d0335dac58ae57`).
++   Extrair em uma nova pasta de desenvolvimento, sem sobrescrever o projeto.
++2. Conferir as camadas originais indicadas em `piloto2/*/runtime.json`.
++   Usar o bundle 0.2.7 preservado, nunca executar o app instalado.
++3. Colocar `testar_instalador_isolado.py` ao lado dos scripts v2 do piloto.
++   Chamar com Python 3.9+ disponível **na estação de teste**:
++   `python3 -B scripts/testar_instalador_isolado.py PILOTO BACKUPS APP_027 RECIBO_NOVO.json`.
++   O teste do bootstrap roda separadamente com PATH de sistema e Python da camada.
++   A trava injetada na transação verifica os caminhos descartáveis; não utilizar
++   esta técnica para instalar ou migrar uma estação real.
++4. O recibo registra cada etapa. A saúde do processo HTTP de prova não confirma
++   a primeira abertura nativa. `instalado_saude_real_pendente` é intencional.
++   O manifesto local é assinado por chave descartável para exercitar verificação;
++   jamais colocar no Dropbox/canal operacional, distribuir a chave ou promovê-lo.
++
++## Provas obrigatórias que não podem ser substituídas por esta bancada
++
++- Apple Silicon limpo (VM/estação dedicada, sem Python/Homebrew pré-instalados):
++  documentar arquitetura, macOS, inventário inicial, executar bootstrap completo
++  com identidade de ensaio; abrir launcher e confirmar saúde e runtime; reiniciar
++  e conferir funcionamento, inclusive Vision em sessão gráfica. Sem produção.
++- Origem 0.2.0 real: em sua estação de origem, com app parado, inventariar bundle
++  e suporte efetivamente utilizados. Criar snapshot local privado verificado
++  sem transportar credenciais; preservar o original intocado. Em cópia isolada,
++  inventariar cada fila, ficha, revisão, diário, memória e PDF, testar falha
++  induzida **após a troca**, conferir reversão por SHA-256 integral, testar
++  atualização e nova abertura em ambiente isolado. Descrever diferenças
++  esperadas e abortar se dados ou configurações não reconhecidos forem perdidos.
++  Prova sintética de 0.2.7 não certifica compatibilidade 0.2.0.
++- Via Expressa: simular lote não vazio de fixture, conferir tratamento de
++  pendências, metadados e múltiplos tipos; não cadastrar/remover. Acesso a remoto
++  verdadeiro depende de autorização específica, leitura apenas; sem replicar
++  tokens. Conferir rclone com backend local primeiro.
++- Preservar ordem OCR macOS Vision → RapidOCR → Tesseract; Windows RapidOCR →
++  Tesseract. Intel/Windows exigem build, pacote e ensaios próprios.
++- Antes de assinar/publicar 0.2.8: revisar licenças, dependências e auxílios
++  restantes; garantir os testes acima, aprovação explícita das origens e
++  verificação do instalador/atualizador. Preservar canal/âncora 0.2.7, agentes
++  atuais, apps legados, dados e branches de distribuição.
++
++## Resultado local em 02/01/2027
++
++- Bootstrap: `conferir` retornou `pacote_verificado_sem_instalacao`.
++  Utilizou Python 3.12 da camada, runtime gerenciado
++  `84c6aacffa5af529bb2e118c969041c4b5d6859eafe642654c5501fbb23b67ca`.
++- Primeira instalação transacional em pasta vazia: passou, saúde HTTP
++  isolada `9b4ae9f22ac1d8e3`; sem Primeira abertura nativa.
++  Rclone local, Poppler, OCR, LibreOffice, RapidOCR e plugin passaram;
++  Vision false na sessão isolada. Não confundir com Mac físico limpo.
++- Via Expressa: prova inicial retornou revisão por quantidade de páginas
++  ausente na ficha fictícia (corretamente não apto). Prova adicional
++  `testar_via_expressa_runtime_local.py`, com PDFs textuais produzidos por
++  LibreOffice e rclone real backend alias local: total 3, 1 livro apto,
++  1 documento apto, 1 revisão preservada, 0 cadastros. Amostras dos aptos
++  com 1 página pesquisável legível e idioma por; 10 arquivos intactos,
++  revisão do manifesto reconfirmada. Nenhuma chamada HTTP externa.
++- Reversão transacional após troca do app e ferramentas de fixture 0.2.7:
++  todos os hashes do app, motor, estado (9 entradas) e trava preservados.
++  Migração da mesma fixture 0.2.7 para 0.2.8 preservou 9 entradas de estado
++  byte a byte, com saúde isolada. Não certificar origem 0.2.0.
++- Processo do harness terminou código zero. Não houve publicação operacional,
++  ativação de atualizador ou alteração da arquitetura.
++
++Para repetir a prova adicional, usar o Python do runtime já restaurado:
++preparar HOME temporário, montar o ambiente exclusivamente por
++`runtime_gerenciado.ambiente_execucao(runtime_root, home_temporario)`,
++adicionar `PYTHONPATH` apontando às ferramentas do piloto, trabalhar
++nesse diretório e invocar `testar_via_expressa_runtime_local.py`.
++O próprio teste cria a configuração rclone alias local sem credenciais;
++exige os três resultados acima e integridade dos dez arquivos.
