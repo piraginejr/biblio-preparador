@@ -38,7 +38,7 @@ def caminhos_windows(root):
         "ghostscript":r/"runtime/ghostscript/bin/gswin64c.exe",
         "ocrmypdf":r/"runtime/python/Scripts/ocrmypdf.exe",
         "rclone":r/"runtime/rclone/rclone.exe",
-        "soffice":r/"runtime/libreoffice/program/soffice.exe",
+        "soffice":r/"runtime/libreoffice/program/soffice.com",
         "ebook-convert":r/"runtime/calibre/ebook-convert.exe",
         "chromium":r/"runtime/browser/chromium/chrome.exe",
     }
@@ -51,6 +51,8 @@ def ambiente_windows(root, home):
     bins=list(dict.fromkeys(str(p.parent) for p in tools.values()))
     env={k:v for k,v in os.environ.items() if k.upper() in
          {"SYSTEMROOT","WINDIR","COMSPEC","PATHEXT","PROCESSOR_ARCHITECTURE","NUMBER_OF_PROCESSORS","SYSTEMDRIVE"}}
+    for folder in (home/"AppData/Roaming",home/"AppData/Local",home/"Temp"):
+        folder.mkdir(parents=True,exist_ok=True)
     env.update({"PATH":os.pathsep.join(bins+[str(Path(sysroot)/"System32"),sysroot]),
                 "USERPROFILE":str(home),"HOME":str(home),"APPDATA":str(home/"AppData/Roaming"),
                 "LOCALAPPDATA":str(home/"AppData/Local"),"TEMP":str(home/"Temp"),"TMP":str(home/"Temp"),
@@ -65,7 +67,7 @@ def ambiente_windows(root, home):
 
 def sondar(python, tools, env, *, timeout=20, runner=subprocess.run):
     python=Path(python)
-    result={"modulos":{},"ferramentas":{},"ner_modelo":False,"linguas_tesseract":[]}
+    result={"modulos":{},"ferramentas":{},"ner_modelo":False,"linguas_tesseract":[],"erros_sonda":{}}
     if not python.is_file():
         result["erro"]="Python dedicado ausente"
         result["completo"]=False
@@ -79,6 +81,7 @@ def sondar(python, tools, env, *, timeout=20, runner=subprocess.run):
         for mod in mods:
             r=call([python,"-B","-c","import "+mod])
             result["modulos"][mod]=bool(r and r.returncode==0)
+            if not result["modulos"][mod]: result["erros_sonda"][mod]=(r.stderr[-600:] if r else "sem retorno/timeout")
     # Comandos conhecidos e fixos, não executar instruções do manifesto.
     args={"pdfinfo":["-v"],"pdftotext":["-v"],"pdftoppm":["-v"],"qpdf":["--version"],
           "tesseract":["--version"],"ghostscript":["--version"],"ocrmypdf":["--version"],
@@ -97,6 +100,7 @@ def sondar(python, tools, env, *, timeout=20, runner=subprocess.run):
         else:
             r=call([p,*flags]) if p and p.is_file() else None
         result["ferramentas"][name]=bool(r and r.returncode==0)
+        if not result["ferramentas"][name]: result["erros_sonda"][name]=(r.stderr[-600:] if r else "ausente/timeout")
     t=tools.get("tesseract")
     if result["ferramentas"].get("tesseract"):
         x=call([t,"--list-langs"])
