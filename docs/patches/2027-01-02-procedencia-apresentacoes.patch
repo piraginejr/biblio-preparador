@@ -1,0 +1,49 @@
+--- a/99-FERRAMENTAS/preparar-livros.py
++++ b/99-FERRAMENTAS/preparar-livros.py
+@@ -6486,10 +6486,16 @@
+ EXTENSOES_APRESENTACAO = {".ppt", ".pptx", ".pps", ".ppsx", ".odp"}
+ 
+ 
+-def origem_e_apresentacao(arquivos_origem):
+-    """A procedência decide o tipo: quem veio de .pptx é apresentação."""
+-    return any(pathlib.Path(str(p)).suffix.lower() in EXTENSOES_APRESENTACAO
+-               for p in (arquivos_origem or []))
++def origem_e_apresentacao(arquivos_origem, nome_pdf=None):
++    """A origem registrada prevalece; só sem ela, aceita sufixo de conversão."""
++    if arquivos_origem:
++        return any(pathlib.Path(str(p)).suffix.lower() in EXTENSOES_APRESENTACAO
++                   for p in arquivos_origem)
++    # Conversões antigas conservam o sufixo da apresentação e, às vezes,
++    # um contador do exportador: Slides.PPTX (2).pdf. Não basta uma
++    # menção à extensão no meio do título nem um arquivo Word.
++    nome = pathlib.Path(str(nome_pdf or "")).name
++    return bool(re.search(r"\.(?:pptx?|ppsx?|odp)(?: \(\d+\))?\.pdf$", nome, re.I))
+ 
+ 
+ def _revisao_define_tipo(rev):
+@@ -6512,7 +6518,7 @@
+     origem_word = any(pathlib.Path(str(p)).suffix.lower() in {
+                          '.doc', '.docx', '.rtf', '.odt', '.fodt', '.sxw', '.txt'}
+                       for p in arquivos_origem)
+-    origem_apresentacao = origem_e_apresentacao(arquivos_origem)
++    origem_apresentacao = origem_e_apresentacao(arquivos_origem, nome)
+ 
+     paginas = paginas if paginas is not None else paginas_pdftotext(caminho)
+     diagnostico = diagnosticar_ocr(caminho, paginas)
+--- a/99-FERRAMENTAS/test_melhorias_lote.py
++++ b/99-FERRAMENTAS/test_melhorias_lote.py
+@@ -403,6 +403,14 @@
+         self.assertTrue(self.P.origem_e_apresentacao([], "Slides.odp.pdf"))
+         self.assertFalse(self.P.origem_e_apresentacao([], "Slides.docx (2).pdf"))
+         self.assertFalse(self.P.origem_e_apresentacao([], "Guia de .pptx e PDF.pdf"))
++
++    def test_procedencia_explicita_tem_prioridade_sobre_nome_pdf(self):
++        self.assertFalse(self.P.origem_e_apresentacao(
++            ["/x/Documento.docx"], "Slides.pptx.pdf"))
++        self.assertTrue(self.P.origem_e_apresentacao(
++            ["/x/Slides.odp"], "Nome generico.pdf"))
++        self.assertFalse(self.P.origem_e_apresentacao([], "Slides.pptx.pdf.html"))
++        self.assertTrue(self.P.origem_e_apresentacao(None, "Slides.PPSX (12).PDF"))
+ 
+     def test_apresentacao_nao_exige_editora_data_nem_autor(self):
+         # a regra ja existente cobra esses campos so de livro/coletanea;
