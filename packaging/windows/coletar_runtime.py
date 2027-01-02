@@ -111,6 +111,18 @@ def acquire_native(name,work,runtime,refs):
         run([seven,"x","-y","-o"+str(extracted),archive])
     # O layout é explicitamente definido pelo executável esperado;
     # não escolher arbitrariamente se houver duas cópias.
+    if name=="calibre" and not list(extracted.rglob(exe)):
+        # O instalador portátil é PE e guarda o arquivo compactado no recurso.
+        # Reconhecer somente uma assinatura explícita, não executar o instalador.
+        resources=[]
+        for candidate in extracted.rglob("*"):
+            if candidate.is_file() and candidate.stat().st_size>1024**2:
+                with candidate.open("rb") as f: sig=f.read(6)
+                if sig.startswith((b"7z\xbc\xaf\x27\x1c",b"PK\x03\x04")): resources.append(candidate)
+        if len(resources)!=1: raise ValueError("Calibre: recurso interno único não reconhecido; receita específica necessária")
+        nested=area/"calibre-extract";nested.mkdir()
+        run([seven,"x","-y","-o"+str(nested),resources[0]])
+        extracted=nested
     p=unique(extracted,exe); source=p.parent
     if sub:
         if source.name.casefold()!=sub: raise ValueError("layout nativo inesperado: "+source.name)
@@ -138,9 +150,14 @@ def python_standalone(work,runtime):
     tar=area/"python.tar.gz";asset_sha=download(a["browser_download_url"],tar,a["digest"])
     extract=area/"extract";extract.mkdir()
     with tarfile.open(tar) as z: z.extractall(extract,filter="data")
-    p=unique(extract,"python.exe")
+    candidates=[p for p in extract.rglob("python.exe") if (p.parent/"Lib").is_dir() and (p.parent/"DLLs").is_dir()]
+    if len(candidates)!=1: raise ValueError("Python: diretório completo Lib/DLLs não identificado univocamente")
+    p=candidates[0]
     # python.exe no diretório de instalação; preservar Lib/DLLs/Scripts/licenças.
     copytree_clean(p.parent,runtime/"python")
+    py=runtime/"python/python.exe"
+    if subprocess.run([str(py),"-m","pip","--version"],capture_output=True,timeout=30).returncode:
+        run([py,"-m","ensurepip","--upgrade"])
     return {"nome":"python","versao":a["name"],"fornecedor":"https://github.com/"+repo,
             "artefato_sha256":asset_sha,"licenca":"PSF e licenças de componentes na distribuição",
             "url":a["browser_download_url"],"release":release["tag_name"]}
