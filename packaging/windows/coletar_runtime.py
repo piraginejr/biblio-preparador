@@ -32,7 +32,7 @@ COMPONENTES={
     "libreoffice": (("Extras","libreoffice"),"soffice.exe","program"),
     "calibre": (("Extras","calibre"),"ebook-convert.exe",""),
 }
-ALTERNATIVOS={"ghostscript": [("Extras","ghostscript")],"calibre":[("Extras","calibre-portable"),("Main","calibre")]}
+ALTERNATIVOS={"ghostscript": [("Extras","ghostscript")]}
 def get(url):
     if not url.startswith("https://"): raise ValueError("URL não HTTPS")
     with urllib.request.urlopen(urllib.request.Request(url,headers=HEADERS),timeout=60) as f:
@@ -89,11 +89,27 @@ def manifest(bucket,name,refs):
     return m,urls,hashes,url
 def acquire_native(name,work,runtime,refs):
     primary,exe,sub=COMPONENTES[name]
+    if name=="calibre":
+        # MSI x64 oficial, hash do manifesto Microsoft WinGet 9.22.0.
+        # Fixado para laboratório; não depender do EXE portátil PE.
+        m={"version":"9.22.0","homepage":"https://calibre-ebook.com","license":"GPL-3.0","manifesto_blob":"1ff2942ffe2333ccded1416defc7fa2b49a43f43",
+           "origem":"https://github.com/microsoft/winget-pkgs/blob/master/manifests/c/calibre/calibre/9.22.0/calibre.calibre.installer.yaml"}
+        url="https://download.calibre-ebook.com/9.22.0/calibre-64bit-9.22.0.msi"
+        expected="1775dda3d82d04f4280cc71d8b40cc4a1904ed879d6bb654c88d896e7e55bdf6"
+        origin=m["origem"]
+    else:
+        m,url,expected,origin=resolve_scoop(primary, name, refs)
+    return extract_native(name,exe,sub,work,runtime,m,url,expected,origin)
+
+def resolve_scoop(primary,name,refs):
     errors=[]
     for bucket,app in [primary,*ALTERNATIVOS.get(name,[])]:
         try: m,url,expected,origin=manifest(bucket,app,refs); break
         except Exception as exc: errors.append(f"{bucket}/{app}:{exc}")
     else: raise ValueError("; ".join(errors))
+    return m,url,expected,origin
+
+def extract_native(name,exe,sub,work,runtime,m,url,expected,origin):
     area=work/name;area.mkdir()
     raw_url=urllib.parse.urldefrag(url)[0]
     ext=Path(urllib.parse.urlsplit(raw_url).path).suffix.lower()
@@ -111,18 +127,6 @@ def acquire_native(name,work,runtime,refs):
         run([seven,"x","-y","-o"+str(extracted),archive])
     # O layout é explicitamente definido pelo executável esperado;
     # não escolher arbitrariamente se houver duas cópias.
-    if name=="calibre" and not list(extracted.rglob(exe)):
-        # O instalador portátil é PE e guarda o arquivo compactado no recurso.
-        # Reconhecer somente uma assinatura explícita, não executar o instalador.
-        resources=[]
-        for candidate in extracted.rglob("*"):
-            if candidate.is_file() and candidate.stat().st_size>1024**2:
-                with candidate.open("rb") as f: sig=f.read(6)
-                if sig.startswith((b"7z\xbc\xaf\x27\x1c",b"PK\x03\x04")): resources.append(candidate)
-        if len(resources)!=1: raise ValueError("Calibre: recurso interno único não reconhecido; receita específica necessária")
-        nested=area/"calibre-extract";nested.mkdir()
-        run([seven,"x","-y","-o"+str(nested),resources[0]])
-        extracted=nested
     p=unique(extracted,exe); source=p.parent
     if sub:
         if source.name.casefold()!=sub: raise ValueError("layout nativo inesperado: "+source.name)
