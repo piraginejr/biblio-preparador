@@ -35,7 +35,7 @@ def wheel_inventory(folder):
     rows=[]
     for path in sorted(folder.glob("*.whl")):
         with zipfile.ZipFile(path) as z:
-            names=[n for n in z.namelist() if n.endswith(".dist-info/METADATA")]
+            names=[n for n in z.namelist() if n.endswith(".dist-info/METADATA") and n.count("/")==1]
             if len(names)!=1: raise ValueError("wheel inválido: "+path.name)
             m=email.message_from_bytes(z.read(names[0]))
             licenses=[n for n in z.namelist() if "/licenses/" in n or Path(n).name.upper().startswith(("LICENSE","COPYING","NOTICE"))]
