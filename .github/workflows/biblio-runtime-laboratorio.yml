@@ -20,6 +20,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Provar transação, guarda nativa e bloqueio do piloto
+        shell: pwsh
+        run: |
+          python -m pip install cryptography
+          Push-Location packaging/windows
+          try { python -B -m unittest -v test_transacao test_gate_nativo test_piloto_local }
+          finally { Pop-Location }
       - name: Coletar e conferir runtime Windows em pasta descartável
         shell: pwsh
         run: python -B packaging/windows/coletar_runtime.py --saida "$env:RUNNER_TEMP/biblio-runtime-win"
@@ -35,7 +42,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   mac-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 35
     env:
       BIBLIO_CI_LAB: "1"
