@@ -1,0 +1,62 @@
+name: Laboratório nativo de dependências (sem publicar binários)
+on:
+  push:
+    branches: [codex/app-mac-biblio]
+    paths:
+      - '.github/workflows/biblio-runtime-laboratorio.yml'
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      BIBLIO_CI_LAB: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Coletar e conferir runtime Windows em pasta descartável
+        shell: pwsh
+        run: python -B packaging/windows/coletar_runtime.py --saida "$env:RUNNER_TEMP/biblio-runtime-win"
+      - name: Guardar somente relatório técnico e locks (sem binários)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: biblio-runtime-win-recibo
+          path: |
+            ${{ runner.temp }}/biblio-runtime-win/RELATORIO.json
+            ${{ runner.temp }}/biblio-runtime-win/coleta/wheelhouse/requirements-lock.txt
+            ${{ runner.temp }}/biblio-runtime-win/coleta/*/manifest.json
+          if-no-files-found: warn
+          retention-days: 7
+  mac-arm64:
+    runs-on: macos-14
+    timeout-minutes: 35
+    env:
+      BIBLIO_CI_LAB: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prova NER, Chromium e Calibre em Mac ARM64
+        run: python -B packaging/distribuicao/coletar_mac_extensoes.py --saida "$RUNNER_TEMP/biblio-extensoes-mac"
+      - name: Guardar somente recibo técnico e lock
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: biblio-extensoes-mac-recibo
+          path: |
+            ${{ runner.temp }}/biblio-extensoes-mac/RELATORIO.json
+            ${{ runner.temp }}/biblio-extensoes-mac/wheelhouse/requirements-lock.txt
+          if-no-files-found: warn
+          retention-days: 7
