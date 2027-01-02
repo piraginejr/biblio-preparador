@@ -1,0 +1,300 @@
+--- a/99-FERRAMENTAS/preparar-livros.py
++++ b/99-FERRAMENTAS/preparar-livros.py
+@@ -104,20 +104,17 @@
+ 
+ # Cadastro editavel que acompanha o aplicativo. O catalogo local amplia essa
+ # memoria com nomes ja confirmados, sem embutir decisoes de um livro no codigo.
+-ARQUIVO_PERIODICOS = pathlib.Path(__file__).with_name(
+-    "periodicos-conhecidos.json")
++from memorias_biblio import caminho as caminho_memoria
++
++ARQUIVO_PERIODICOS = caminho_memoria("periodicos-conhecidos.json", __file__)
+ _CACHE_PERIODICOS = None
+-ARQUIVO_TITULOS_RUIDOSOS = pathlib.Path(__file__).with_name(
+-    "titulos-ruidosos-conhecidos.json")
++ARQUIVO_TITULOS_RUIDOSOS = caminho_memoria("titulos-ruidosos-conhecidos.json", __file__)
+ _CACHE_TITULOS_RUIDOSOS = None
+-ARQUIVO_AUTORES_RUIDOSOS = pathlib.Path(__file__).with_name(
+-    "autores-ruidosos-conhecidos.json")
++ARQUIVO_AUTORES_RUIDOSOS = caminho_memoria("autores-ruidosos-conhecidos.json", __file__)
+ _CACHE_AUTORES_RUIDOSOS = None
+-ARQUIVO_AUTORES_CONHECIDOS = pathlib.Path(__file__).with_name(
+-    "autores-conhecidos.json")
++ARQUIVO_AUTORES_CONHECIDOS = caminho_memoria("autores-conhecidos.json", __file__)
+ _CACHE_AUTORES_CONHECIDOS = None
+-ARQUIVO_EDITORAS_CIDADES = pathlib.Path(__file__).with_name(
+-    "editoras-cidades.json")
++ARQUIVO_EDITORAS_CIDADES = caminho_memoria("editoras-cidades.json", __file__)
+ _CACHE_EDITORAS_CIDADES = None
+ _CACHE_FONTES_COMERCIAIS = {}
+ # Flag do macOS para arquivo gerenciado por provedor e ainda sem dados locais.
+@@ -1263,7 +1260,7 @@
+         if not os.path.isfile(plugin):
+             raise FileNotFoundError("plugin de OCR não instalado")
+         # O plugin escolhe o reconhecimento. OCRmyPDF monta a camada de texto.
+-        comando = ["ocrmypdf", "-l", idioma, "--plugin", plugin,
++        comando = ([sys.executable, "-m", "ocrmypdf"] if os.name == "nt" else ["ocrmypdf"]) + ["-l", idioma, "--plugin", plugin,
+                    "--output-type", "pdf", modo,
+                    "--rotate-pages", "--rotate-pages-threshold", "1",
+                    "--optimize", str(otimizar), "--jobs", "2",
+--- a/99-FERRAMENTAS/identificar.py
++++ b/99-FERRAMENTAS/identificar.py
+@@ -22,6 +22,7 @@
+ """
+ 
+ import re, unicodedata, json, pathlib
++from memorias_biblio import caminho as caminho_memoria
+ 
+ _CACHE_AUTORES_CONHECIDOS = None
+ 
+@@ -31,7 +32,7 @@
+     if _CACHE_AUTORES_CONHECIDOS is not None:
+         return _CACHE_AUTORES_CONHECIDOS
+     tabela = {}
+-    arq = pathlib.Path(__file__).with_name("autores-conhecidos.json")
++    arq = caminho_memoria("autores-conhecidos.json", __file__)
+     if arq.is_file():
+         try:
+             dados = json.loads(arq.read_text(encoding="utf-8"))
+--- a/99-FERRAMENTAS/enviar-livro-api.py
++++ b/99-FERRAMENTAS/enviar-livro-api.py
+@@ -198,6 +198,8 @@
+ 
+ def ler_chave_chaves():
+     """Lê a credencial no armazenamento nativo, sem expô-la no código."""
++    if os.environ.get("BIBLIO_PILOTO_SEM_REDE") == "1":
++        return ""
+     if os.name == "nt":
+         return biblio_plataforma.ler_credencial_windows(CHAVES_SERVICO, CHAVES_CONTA)
+     try:
+@@ -212,6 +214,8 @@
+ 
+ def guardar_chave_chaves(chave=""):
+     """Guarda a chave no armazenamento nativo sem argumentos de processo."""
++    if os.environ.get("BIBLIO_PILOTO_SEM_REDE") == "1":
++        raise RuntimeError("Piloto: armazenamento de credenciais bloqueado")
+     chave = chave or getpass.getpass("Chave da API (armazenamento de credenciais do sistema): ")
+     if not chave:
+         raise ValueError("chave da API ausente")
+--- /dev/null
++++ b/99-FERRAMENTAS/memorias_biblio.py
+@@ -0,0 +1,16 @@
++"""Localização de memórias editáveis, fora de slots de código quando configurada."""
++import os
++from pathlib import Path
++NOMES=frozenset(("periodicos-conhecidos.json","titulos-ruidosos-conhecidos.json",
++    "autores-ruidosos-conhecidos.json","autores-conhecidos.json","editoras-cidades.json"))
++
++def caminho(nome, origem):
++    if nome not in NOMES: raise ValueError("memória desconhecida")
++    configurado=os.environ.get("BIBLIO_MEMORIAS_DIR")
++    if not configurado: return Path(origem).with_name(nome)  # Mac/legado: mantém comportamento
++    root=Path(configurado)
++    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
++        raise ValueError("pasta persistente de memórias ausente ou inválida")
++    p=root/nome
++    if p.is_symlink(): raise ValueError("memória simbólica")
++    return p
+--- /dev/null
++++ b/99-FERRAMENTAS/test_memorias_persistentes.py
+@@ -0,0 +1,25 @@
++import os
++from pathlib import Path
++import tempfile
++import unittest
++from unittest.mock import patch
++from memorias_biblio import caminho
++
++class Memorias(unittest.TestCase):
++    def test_default_legacy(self):
++        with patch.dict(os.environ,{},clear=True):
++            self.assertEqual(caminho("autores-conhecidos.json","/legacy/identificar.py"),Path("/legacy/autores-conhecidos.json"))
++    def test_persistencia_entre_slots(self):
++        with tempfile.TemporaryDirectory() as t,patch.dict(os.environ,{"BIBLIO_MEMORIAS_DIR":t}):
++            a=caminho("autores-conhecidos.json","/motor/slot-a/identificar.py")
++            a.write_bytes(b"memoria original")
++            b=caminho("autores-conhecidos.json","/motor/slot-b/identificar.py")
++            self.assertEqual(a,b);self.assertEqual(b.read_bytes(),b"memoria original")
++    def test_nome_invalido(self):
++        with self.assertRaises(ValueError): caminho("../arquivo","/legacy/identificar.py")
++    def test_symlink(self):
++        with tempfile.TemporaryDirectory() as t,patch.dict(os.environ,{"BIBLIO_MEMORIAS_DIR":t}):
++            p=Path(t)/"autores-conhecidos.json";p.symlink_to(Path(t)/"outro")
++            with self.assertRaises(ValueError): caminho(p.name,"/legacy/identificar.py")
++
++if __name__=="__main__": unittest.main()
+--- a/scripts/ambiente_biblio.py
++++ b/scripts/ambiente_biblio.py
+@@ -461,7 +461,7 @@
+                 raise ValueError("nomes duplicados")
+             manifesto = json.load(t.extractfile("MANIFESTO.json"))
+             camadas = {Path(m.name).parts[0] for m in membros if m.name != "MANIFESTO.json"}
+-            if len(camadas) != 1 or not camadas <= {*CAMADAS, OPERACIONAL}:
++            if len(camadas) != 1 or not camadas <= {*CAMADAS, OPERACIONAL, "pesquisa"}:
+                 raise ValueError("camada desconhecida")
+             camada = next(iter(camadas))
+             raiz = temp / camada
+--- a/scripts/runtime_gerenciado.py
++++ b/scripts/runtime_gerenciado.py
+@@ -10,9 +10,10 @@
+ import tempfile
+ 
+ import ambiente_biblio as ambiente
++from extensoes_runtime_mac import resolver as resolver_pesquisa
+ 
+ OBRIGATORIAS = {"operacional", "cli", "poppler", "libreoffice"}
+-OPCIONAIS = {"agy"}
++OPCIONAIS = {"agy", "pesquisa"}
+ MAX_COMPACTADO = 4 * 1024**3
+ MAX_EXPANDIDO = 8 * 1024**3
+ EXECUTAVEIS = {
+@@ -80,6 +81,8 @@
+     shim = root / "bin/ocrmypdf"
+     if shim.is_symlink() or shim.read_text() != SHIM or not os.access(shim, os.X_OK):
+         raise ValueError("atalho OCR divergente")
++    if "pesquisa" in especificacao["camadas"] and resolver_pesquisa(root) is None:
++        raise ValueError("camada pesquisa ausente")
+     return rid
+ 
+ 
+@@ -156,6 +159,11 @@
+            "TESSDATA_PREFIX": str(root / "operacional/share/tessdata"),
+            "PYTHONTZPATH": str(root / "operacional/share/zoneinfo"),
+            "BIBLIO_CLAUDE": "0", "BIBLIO_APPLE": "0"}
++    pesquisa = resolver_pesquisa(root)
++    if pesquisa:
++        env["PYTHONPATH"] = str(pesquisa["site_packages"])
++        env["BIBLIO_CHROMIUM"] = str(pesquisa["chromium"])
++        env["PATH"] = str(pesquisa["ebook_convert"].parent) + ":" + env["PATH"]
+     return env
+ 
+ 
+@@ -220,4 +228,17 @@
+             if b"Biblio" not in run("pdftotext", "neural.pdf", "-"):
+                 raise RuntimeError("plugin OCR do motor não gerou texto pesquisável")
+             report.update(rapidocr=True, plugin_motor=True)
++        pesquisa = resolver_pesquisa(root)
++        report["pesquisa_ner_ebooks"] = False
++        if pesquisa:
++            run(python, "-B", "-c",
++                "import spacy; n=spacy.load('pt_core_news_sm'); assert len(n('Curitiba, Brasil.'))>0")
++            run(python, "-B", "-c",
++                "from playwright.sync_api import sync_playwright; import sys; p=sync_playwright().start(); "
++                "b=p.chromium.launch(executable_path=sys.argv[1],headless=True); "
++                "page=b.new_page(); page.set_content('<title>Biblio</title>'); "
++                "assert page.title()=='Biblio'; b.close(); p.stop()", str(pesquisa["chromium"]))
++            run(str(pesquisa["ebook_convert"]), "origem.txt", "origem.epub", timeout=120)
++            if not (work/"origem.epub").is_file(): raise RuntimeError("ebook não produzido")
++            report["pesquisa_ner_ebooks"] = True
+         return report
+--- /dev/null
++++ b/scripts/extensoes_runtime_mac.py
+@@ -0,0 +1,27 @@
++"""Contrato da camada de pesquisa Mac. O recibo é parte do inventário assinado."""
++import json
++import os
++from pathlib import Path
++
++def resolver(runtime):
++    root=Path(runtime)/"pesquisa"
++    if not root.exists(): return None  # camadas históricas continuam aceitas; não são completas
++    if root.is_symlink() or not root.is_dir(): raise ValueError("camada de pesquisa inválida")
++    receipt=root/"capacidades.json"
++    if receipt.is_symlink(): raise ValueError("recibo da camada simbólico")
++    m=json.loads(receipt.read_bytes())
++    if set(m)!={"formato","site_packages","chromium","ebook_convert"} or m["formato"]!=1:
++        raise ValueError("contrato da pesquisa inválido")
++    result={}
++    for n in ("site_packages","chromium","ebook_convert"):
++        v=m[n]
++        if not isinstance(v,str) or not v or "\\" in v or any(x in ("",".","..") for x in v.split("/")):
++            raise ValueError("caminho de capacidade inválido")
++        p=root/v
++        if p.is_symlink() or not p.resolve().is_relative_to(root.resolve()):
++            raise ValueError("capacidade fora da camada")
++        if n=="site_packages":
++            if not p.is_dir(): raise ValueError("site-packages faltante")
++        elif not p.is_file() or not os.access(p,os.X_OK): raise ValueError("executável faltante: "+n)
++        result[n]=p
++    return result
+--- /dev/null
++++ b/scripts/test_extensoes_runtime_mac.py
+@@ -0,0 +1,36 @@
++import json
++from pathlib import Path
++import tempfile
++import unittest
++from extensoes_runtime_mac import resolver
++
++class Pesquisa(unittest.TestCase):
++    def setUp(self):
++        self.t=tempfile.TemporaryDirectory();self.addCleanup(self.t.cleanup)
++        self.root=Path(self.t.name);self.layer=self.root/"pesquisa"
++    def prepare(self):
++        self.layer.mkdir()
++        (self.layer/"site").mkdir()
++        for n in ("browser","calibre"):
++            p=self.layer/n;p.write_text("#!/bin/sh\n");p.chmod(0o700)
++        self.m={"formato":1,"site_packages":"site","chromium":"browser","ebook_convert":"calibre"}
++        self.write()
++    def write(self):
++        (self.layer/"capacidades.json").write_text(json.dumps(self.m))
++    def test_legacy_unchanged(self):
++        self.assertIsNone(resolver(self.root))
++    def test_layout(self):
++        self.prepare()
++        self.assertEqual(resolver(self.root)["chromium"],self.layer/"browser")
++    def test_escape(self):
++        self.prepare();self.m["chromium"]="../browser";self.write()
++        with self.assertRaises(ValueError): resolver(self.root)
++    def test_symlink(self):
++        self.prepare();(self.layer/"browser").unlink()
++        (self.layer/"browser").symlink_to("/bin/sh")
++        with self.assertRaises(ValueError): resolver(self.root)
++    def test_missing_tool(self):
++        self.prepare();(self.layer/"calibre").unlink()
++        with self.assertRaises(ValueError): resolver(self.root)
++
++if __name__=="__main__": unittest.main()
+--- a/packaging/macos/BiblioPreparador.swift
++++ b/packaging/macos/BiblioPreparador.swift
+@@ -405,6 +405,39 @@
+             environment["PATH"] = (bins + [soffice.deletingLastPathComponent().path,
+                 "/usr/bin", "/bin", "/usr/sbin", "/sbin"]).joined(separator: ":")
+             environment["PYTHONPATH"] = nil
++            environment["BIBLIO_CHROMIUM"] = nil
++            let pesquisa = runtime.appendingPathComponent("pesquisa", isDirectory: true)
++            if fm.fileExists(atPath: pesquisa.path) {
++                let recibo = pesquisa.appendingPathComponent("capacidades.json")
++                guard let obj = try JSONSerialization.jsonObject(with: Data(contentsOf: recibo)) as? [String: Any],
++                      obj["formato"] as? Int == 1 else {
++                    throw AppError("Contrato de pesquisa inválido.")
++                }
++                let base = pesquisa.resolvingSymlinksInPath().standardizedFileURL.path
++                func caminhoPesquisa(_ key: String) throws -> URL {
++                    guard let rel = obj[key] as? String, !rel.isEmpty,
++                          !rel.contains("\\"),
++                          rel.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({
++                              !$0.isEmpty && $0 != "." && $0 != ".."
++                          }) else { throw AppError("Caminho de pesquisa inválido.") }
++                    let url = pesquisa.appendingPathComponent(rel)
++                    guard url.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(base + "/") else {
++                        throw AppError("Dependência fora da camada de pesquisa.")
++                    }
++                    return url
++                }
++                let packages = try caminhoPesquisa("site_packages")
++                let chromium = try caminhoPesquisa("chromium")
++                let calibre = try caminhoPesquisa("ebook_convert")
++                var directory: ObjCBool = false
++                guard fm.fileExists(atPath: packages.path, isDirectory: &directory), directory.boolValue,
++                      fm.isExecutableFile(atPath: chromium.path), fm.isExecutableFile(atPath: calibre.path) else {
++                    throw AppError("Camada de pesquisa incompleta.")
++                }
++                environment["PYTHONPATH"] = packages.path
++                environment["BIBLIO_CHROMIUM"] = chromium.path
++                environment["PATH"] = calibre.deletingLastPathComponent().path + ":" + (environment["PATH"] ?? "")
++            }
+             environment["PYTHONHOME"] = nil
+             environment["PYTHONNOUSERSITE"] = "1"
+             environment["BIBLIO_RUNTIME_GERENCIADO"] = id
