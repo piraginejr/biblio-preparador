@@ -33,7 +33,7 @@ class TransactionTests(unittest.TestCase):
         self.before={p.name:digest(p) for p in self.data.iterdir()}
     def release(self,versao="0.2.8",origens=(),**fields):
         files={n:("fixture "+versao+" "+n).encode() for n in (
-            "runtime/python/python.exe","installer/transacao.py","installer/operacao.py","installer/contrato_runtime.py",
+            "runtime/python/python.exe","installer/transacao.py","installer/operacao.py","installer/piloto_local.py","installer/contrato_runtime.py",
             "installer/Biblio.ps1","motor/99-FERRAMENTAS/biblio_app_visual.py","runtime/INVENTARIO.json")}
         z=self.channel/"payload.zip"
         with zipfile.ZipFile(z,"w") as f:
