@@ -67,7 +67,7 @@ def signed_manifest(raw, sig, key, fingerprint, pilot):
         nome_seguro(p)
         if p.casefold() in seen or not HEX.fullmatch(h): raise ValueError("inventário divergente")
         seen.add(p.casefold())
-    required={"runtime/python/python.exe","installer/transacao.py","installer/operacao.py","installer/contrato_runtime.py","installer/Biblio.ps1","motor/99-FERRAMENTAS/biblio_app_visual.py","runtime/INVENTARIO.json"}
+    required={"runtime/python/python.exe","installer/transacao.py","installer/operacao.py","installer/piloto_local.py","installer/contrato_runtime.py","installer/Biblio.ps1","motor/99-FERRAMENTAS/biblio_app_visual.py","runtime/INVENTARIO.json"}
     if not required<=files.keys(): raise ValueError("componentes ausentes")
     return m
 
