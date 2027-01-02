@@ -267,5 +267,66 @@ class ContinuidadeTest(unittest.TestCase):
         self.assertEqual(alvo.read_bytes(), b"divergente")
 
 
+    def test_falha_em_historico_antigo_nao_bloqueia_atual_nem_retentativa(self):
+        self.assertTrue(self.sync())
+        self.contexto.write_text("primeira revisão\nsegunda revisão", encoding="utf-8")
+        inter = b.registrar_continuidade(self.backups,self.contexto)
+        self.contexto.write_text("primeira revisão\nsegunda revisão\nterceira revisão", encoding="utf-8")
+        original = b.copiar_verificado
+        def falha(src,dest,esperado,privado=False):
+            if dest == (self.d/"continuidade/historico"/inter.name):
+                raise OSError(11,"Resource deadlock avoided")
+            return original(src,dest,esperado,privado=privado)
+        with patch.object(b,"copiar_verificado",side_effect=falha):
+            self.assertFalse(self.sync())
+        r=json.loads((self.backups/"recibos/continuidade.json").read_text())["dropbox_pasta_local"]
+        self.assertEqual(r["estado"],"pendente")
+        self.assertEqual(r["copia_atual"]["estado"],"verificado")
+        self.assertEqual(r["revisao_atual_historico"],"verificado")
+        self.assertEqual(r["historico_pendentes"][0]["sha256"],inter.stem)
+        self.assertEqual(self.atual(self.d).read_bytes(),self.contexto.read_bytes())
+        self.assertTrue(self.sync())
+        self.assertEqual((self.d/"continuidade/historico"/inter.name).read_bytes(),inter.read_bytes())
+
+    def test_falha_em_historico_atual_preserva_copia_estavel(self):
+        self.assertTrue(self.sync())
+        anterior=self.atual(self.d).read_bytes()
+        self.contexto.write_text("primeira revisão\nnovo",encoding="utf-8")
+        atual=b.registrar_continuidade(self.backups,self.contexto)
+        original=b.copiar_verificado
+        def falha(src,dest,esperado,privado=False):
+            if dest==self.d/"continuidade/historico"/atual.name:
+                raise OSError(11,"Resource deadlock avoided")
+            return original(src,dest,esperado,privado=privado)
+        with patch.object(b,"copiar_verificado",side_effect=falha):
+            self.assertFalse(self.sync())
+        r=json.loads((self.backups/"recibos/continuidade.json").read_text())["dropbox_pasta_local"]
+        self.assertEqual(r["copia_atual"]["estado"],"pendente")
+        self.assertEqual(self.atual(self.d).read_bytes(),anterior)
+        self.assertTrue(self.sync())
+
+    def test_estacao_defasada_nao_regride_documento_append_only(self):
+        self.assertTrue(self.sync())
+        antiga=self.contexto.read_bytes()
+        self.contexto.write_bytes(antiga+b"\ncheckpoint da outra estacao")
+        self.assertTrue(self.sync())
+        nova=self.contexto.read_bytes()
+        self.contexto.write_bytes(antiga)
+        self.assertFalse(self.sync())
+        self.assertEqual(self.atual(self.d).read_bytes(),nova)
+        self.assertEqual(self.atual(self.k).read_bytes(),nova)
+        r=json.loads((self.backups/"recibos/continuidade.json").read_text())["dropbox_pasta_local"]
+        self.assertIn("mais recente",r["copia_atual"]["motivo"])
+
+    def test_conflito_de_copia_estavel_preserva_novo_checkpoint_imutavel(self):
+        self.assertTrue(self.sync())
+        self.atual(self.d).write_text("edição desconhecida",encoding="utf-8")
+        self.contexto.write_text("primeira revisão\ncheckpoint local",encoding="utf-8")
+        atual=b.registrar_continuidade(self.backups,self.contexto)
+        self.assertFalse(self.sync())
+        self.assertEqual(self.atual(self.d).read_text(),"edição desconhecida")
+        self.assertEqual((self.d/"continuidade/historico"/atual.name).read_bytes(),self.contexto.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()
