@@ -152,7 +152,12 @@ def snapshot_continuar(contexto, historico):
 
 
 def copiar_continuidade(historico, atual, destino, volume=None):
-    """Versões imutáveis e uma cópia atual. Nunca substitui edição desconhecida."""
+    """Prioriza a revisão atual; falha de histórico antigo não bloqueia as outras.
+
+    Uma cópia divergente nunca é sobrescrita. Atualizar o documento estável
+    exige verificar a revisão atual e a anterior arquivada. Cada erro de
+    histórico é retentável e explícito; verificado significa tudo conferido.
+    """
     try:
         if volume is not None and (not volume.is_dir() or not os.path.ismount(volume)):
             raise ValueError("volume não montado")
@@ -161,36 +166,82 @@ def copiar_continuidade(historico, atual, destino, volume=None):
         pasta = pasta_privada(destino / "continuidade")
         arquivo = pasta / CONTEXTO_NOME
         hist = pasta_privada(pasta / "historico")
-        versoes = sorted(p for p in historico.glob("*.md") if HEX64.fullmatch(p.stem))
-        for p in versoes:
-            copiar_verificado(p, hist / p.name, p.stem, privado=True)
+        versoes = {p.stem:p for p in sorted(historico.glob("*.md")) if HEX64.fullmatch(p.stem)}
         sha = atual.stem
-        if arquivo.is_symlink():
-            raise ValueError("documento de destino é link simbólico")
-        if not arquivo.exists():
-            copiar_verificado(atual, arquivo, sha, privado=True)
+        if versoes.get(sha) != atual or atual.is_symlink() or digest(atual) != sha:
+            raise ValueError("revisão atual local inválida")
+        conferidas, pendentes = set(), {}
+
+        def replicar(revisao):
+            if revisao in conferidas:
+                return True
+            if revisao in pendentes:
+                return False
+            p = versoes[revisao]
+            try:
+                copiar_verificado(p, hist / p.name, revisao, privado=True)
+                conferidas.add(revisao)
+                return True
+            except (OSError, ValueError) as exc:
+                pendentes[revisao] = str(exc)
+                return False
+
+        # O último checkpoint, que permite recuperar contexto em outra
+        # estação, deve ser replicado antes da fila de revisões antigas.
+        atual_ok = replicar(sha)
+        atual_recibo = {"estado": "pendente"}
+        if not atual_ok:
+            atual_recibo["motivo"] = "histórico da revisão atual pendente"
         else:
-            anterior = digest(arquivo)
-            if anterior != sha:
-                # Só substituir uma cópia que sabemos ser nossa, já arquivada.
-                if anterior not in {p.stem for p in versoes}:
-                    raise FileExistsError("edição divergente no destino; preservada")
-                if digest(hist / (anterior + ".md")) != anterior:
-                    raise ValueError("revisão anterior não está preservada")
-                fd, tmp = tempfile.mkstemp(dir=pasta, prefix=".atualizando-")
-                try:
-                    with os.fdopen(fd, "wb") as out, atual.open("rb") as source:
-                        shutil.copyfileobj(source, out)
-                        out.flush()
-                        os.fsync(out.fileno())
-                    if digest(Path(tmp)) != sha or arquivo.is_symlink() or digest(arquivo) != anterior:
-                        raise ValueError("cópia ou destino alterado durante a atualização")
-                    os.replace(tmp, arquivo)
-                finally:
-                    Path(tmp).unlink(missing_ok=True)
-        if digest(arquivo) != sha:
-            raise ValueError("hash do documento atual divergente")
-        return {"estado": "verificado", "sha256": sha, "versoes": len(versoes)}
+            try:
+                if arquivo.is_symlink():
+                    raise ValueError("documento de destino é link simbólico")
+                if not arquivo.exists():
+                    copiar_verificado(atual, arquivo, sha, privado=True)
+                else:
+                    anterior = digest(arquivo)
+                    if anterior != sha:
+                        if anterior not in versoes:
+                            raise FileExistsError("edição divergente no destino; preservada")
+                        if not replicar(anterior) or digest(hist / (anterior + ".md")) != anterior:
+                            raise ValueError("revisão anterior não está preservada")
+                        # Uma estação defasada não pode vencer por ter feito
+                        # o último backup. Detectar retrocesso append-only.
+                        anterior_bytes = versoes[anterior].read_bytes()
+                        novos_bytes = atual.read_bytes()
+                        if anterior_bytes != novos_bytes and anterior_bytes.startswith(novos_bytes):
+                            raise ValueError("destino contém continuação mais recente; preservado")
+                        fd, tmp = tempfile.mkstemp(dir=pasta, prefix=".atualizando-")
+                        try:
+                            with os.fdopen(fd, "wb") as out:
+                                out.write(novos_bytes)
+                                out.flush()
+                                os.fsync(out.fileno())
+                            if digest(Path(tmp)) != sha or arquivo.is_symlink() or digest(arquivo) != anterior:
+                                raise ValueError("cópia ou destino alterado durante a atualização")
+                            os.replace(tmp, arquivo)
+                        finally:
+                            Path(tmp).unlink(missing_ok=True)
+                if digest(arquivo) != sha:
+                    raise ValueError("hash do documento atual divergente")
+                atual_recibo = {"estado": "verificado", "sha256": sha}
+            except (OSError, ValueError) as exc:
+                atual_recibo["motivo"] = str(exc)
+
+        # Retenta a fila histórica inteira, sem apagar conflitos e sem
+        # parar em um placeholder/erro transitório do provedor de arquivos.
+        for revisao in versoes:
+            replicar(revisao)
+        completo = atual_recibo["estado"] == "verificado" and not pendentes
+        result = {"estado": "verificado" if completo else "pendente",
+                  "sha256": sha, "versoes": len(versoes),
+                  "copia_atual": atual_recibo,
+                  "revisao_atual_historico": "verificado" if atual_ok else "pendente",
+                  "historico_verificado": len(conferidas),
+                  "historico_pendentes": [{"sha256": r, "motivo": m} for r,m in pendentes.items()]}
+        if not completo:
+            result["motivo"] = atual_recibo.get("motivo", "histórico antigo pendente; cópia atual conferida")
+        return result
     except (OSError, ValueError) as exc:
         return {"estado": "pendente", "motivo": str(exc)}
 
